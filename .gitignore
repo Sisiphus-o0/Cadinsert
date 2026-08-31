@@ -1,0 +1,9 @@
+.venv/
+.obsidian/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+out/
+*.step
