@@ -1,3 +1,5 @@
+import pytest
+
 from cadinsert.cli import main
 
 EXPLICIT = ["--shape", "S", "--size", "12.7", "--thickness", "4.76", "--corner-radius", "0.8",
@@ -56,3 +58,31 @@ def test_shapes(capsys):
     out = capsys.readouterr().out
     assert "T3=3.969" in out
     assert "Losange 50deg" in out
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["generate", "CNMG120408", "--shape", "T", "--info"], "--shape ne s'utilise que sans designation"),
+    (["generate", "CNMG120408", "--ratio", "3", "--info"], "--ratio est sans effet"),
+    (["generate", "TNMG160408", "--angle", "50", "--info"], "--angle est sans effet"),
+    (["generate", "CNMG120408", "--n-sides", "7", "--info"], "--n-sides est sans effet"),
+    (["generate", "CNMG120408-PM/4325", "--info"], "Code fabricant invalide"),
+    (["generate", "--info"], "fournissez une designation"),
+])
+def test_ignored_or_invalid_options_are_refused(argv, message, capsys):
+    assert main(argv) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("Erreur:") and message in err
+
+
+def test_shape_options_where_they_apply(capsys):
+    assert main(["generate", "SNMA120408", "--n-sides", "6", "--info"]) == 0
+    assert main(["generate", "CNMG120408", "--angle", "75", "--info"]) == 0
+    # Ronde en parametres explicites : pas de rayon de bec a fournir.
+    assert main(["generate", "--shape", "R", "--size", "12", "--thickness", "4.76",
+                 "--clearance-angle", "7", "--info"]) == 0
+    assert main(["generate", "RCMT1204MO", "--info"]) == 0
+
+
+def test_debug_shows_the_trace_of_value_errors():
+    with pytest.raises(ValueError):
+        main(["--debug", "generate", "CNMA120408", "--thickness", "0", "--info"])

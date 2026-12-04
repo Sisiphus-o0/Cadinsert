@@ -51,7 +51,10 @@ def build_parts() -> list[tuple[str, object]]:
         turning("TCMT16T308T", "TCMT16T308T (arete chanfreinee, code T)"),
         milling("SEHT120408", "SEHT120408 --kind milling"),
     ]
-    # Exemple "parametres explicites", sans designation ISO du tout.
+    # Exemple "parametres explicites", sans designation ISO du tout. Depouille
+    # 5deg : le rayon de bec (0.8 mm) reste superieur au retrait de depouille
+    # (4.76 x tan 5deg = 0.42 mm), condition pour que l'arrondi d'arete soit
+    # construit (sinon il est ecarte avec un avertissement).
     explicit = InsertParams(
         label="custom-S19-explicit",
         shape_family="regular",
@@ -61,7 +64,7 @@ def build_parts() -> list[tuple[str, object]]:
         size_mm=19.05,
         thickness_mm=4.76,
         corner_radius_mm=0.8,
-        clearance_angle_deg=11.0,
+        clearance_angle_deg=5.0,
         hole_style="plain",
         hole_diameter_mm=6.35,
         chipbreaker_style="both",
@@ -87,7 +90,8 @@ def main(out_path: str = "showcase_palette.step") -> None:
         print(f"[{i}] {label} -> pos ({x:.1f}, {y:.1f})")
 
     palette = Compound(children=children)
-    export_step(palette, out_path)
+    if export_step(palette, out_path) is False:
+        raise SystemExit(f"Echec de l'ecriture de {out_path}")
     print(f"\n-> {out_path} ({len(children)} plaquettes)")
 
 

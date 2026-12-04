@@ -8,7 +8,10 @@ designation ISO 1832 puis de surcharger n'importe quelle cote via la CLI
 
 `InsertParams.resolved()` valide les parametres (ValueError avec un message
 explicite) et calcule les valeurs derivees (trou, fraisure, brise-copeaux)
-en garantissant qu'elles tiennent dans la plaquette.
+en garantissant qu'elles tiennent dans la plaquette. Il ecarte aussi, avec
+un avertissement, ce qui ne peut pas etre construit de facon fiable
+(preparation d'arete quand le rayon de bec est inferieur au retrait de
+depouille, rayon de bec d'une plaquette ronde).
 """
 
 from __future__ import annotations
@@ -48,6 +51,10 @@ _MIN_CHIPBREAKER_LAND_MM = 0.2
 # Profondeur maximale de gorge, en fraction de l'epaisseur.
 _CHIPBREAKER_MAX_DEPTH = {"one": 0.6, "both": 0.35}
 _MAX_CLEARANCE_ANGLE_DEG = 45.0
+# Profondeur maximale de la preparation d'arete (chanfrein + arrondi), en
+# fraction de la hauteur disponible : l'epaisseur, ou la demi-epaisseur pour
+# une plaquette reversible (preparee sur les deux faces).
+_EDGE_PREP_MAX_DEPTH = 0.5
 _MIN_BOTTOM_INRADIUS_MM = 0.5
 
 _EPS = 1e-9
@@ -211,9 +218,75 @@ class InsertParams:
         """
         p = replace(self)
         p.validate()
+        p._drop_round_corner_radius()
+        p._drop_unbuildable_edge_preparation()
         p._resolve_hole()
         p._resolve_chipbreaker()
+        p._check_edge_preparation()
         return p
+
+    def _drop_round_corner_radius(self) -> None:
+        if self.shape_family == "round" and self.corner_radius_mm > 0:
+            warnings.warn(f"Rayon de bec ({self.corner_radius_mm} mm) sans objet pour une plaquette "
+                          "ronde : ignore.", stacklevel=4)
+            self.corner_radius_mm = 0.0
+
+    def _drop_unbuildable_edge_preparation(self) -> None:
+        """Plaquette positive dont le rayon de bec est inferieur (ou egal) au
+        retrait de depouille : le conge du bas aurait un rayon negatif, OCCT
+        approche alors les flancs du bec et un arrondi/chanfrein donne, selon
+        les cas, un echec ou un solide valide mais aberrant (face de plusieurs
+        metres). La preparation d'arete est donc ecartee, avec un
+        avertissement."""
+        if not (self.edge_chamfer_mm > 0 or self.edge_honing_mm > 0):
+            return
+        r, inset = self.corner_radius_mm, self.clearance_inset_mm
+        if self.shape_family == "round" or not 0 < r <= inset + 1e-6:
+            return
+        what = " + ".join(
+            label for value, label in ((self.edge_chamfer_mm, f"chanfrein {self.edge_chamfer_mm} mm"),
+                                       (self.edge_honing_mm, f"arrondi {self.edge_honing_mm} mm"))
+            if value > 0
+        )
+        warnings.warn(
+            f"Preparation d'arete ({what}) ignoree : rayon de bec ({r} mm) inferieur au retrait de "
+            f"depouille ({inset:.2f} mm = epaisseur x tan(depouille)) ; les flancs du bec sont "
+            "approches par OCCT et ne se pretent pas a un arrondi/chanfrein fiable. La plaquette "
+            "garde une arete vive.",
+            stacklevel=4,
+        )
+        self.edge_chamfer_mm = 0.0
+        self.edge_honing_mm = 0.0
+
+    def _check_edge_preparation(self) -> None:
+        """La preparation d'arete doit laisser un plateau autour du trou et ne
+        pas descendre trop bas sur le flanc (sur une plaquette reversible, les
+        deux faces sont preparees). Avec un brise-copeaux, `_resolve_chipbreaker`
+        la garde deja sur la terre."""
+        chamfer, honing = self.edge_chamfer_mm, self.edge_honing_mm
+        if chamfer == 0 and honing == 0:
+            return
+        m = _HOLE_CLEARANCE_MARGIN_MM
+        top_ext, bottom_ext = self._hole_extents()
+        room = self.inscribed_diameter_mm / 2.0 - top_ext - m
+        if self.double_sided:
+            room = min(room, self.bottom_inscribed_diameter_mm / 2.0 - bottom_ext - m)
+        if chamfer + honing > room + _EPS:
+            raise ValueError(
+                f"Preparation d'arete trop large (chanfrein {chamfer} mm + arrondi {honing} mm) : "
+                f"{_floor(max(room, 0.0), 2)} mm disponibles entre l'arete et "
+                f"{'le trou' if top_ext else 'le centre'}."
+            )
+        depth = chamfer * math.tan(math.radians(self.edge_chamfer_angle_deg)) + honing
+        height = self.thickness_mm / 2.0 if self.double_sided else self.thickness_mm
+        max_depth = _EDGE_PREP_MAX_DEPTH * height
+        if depth > max_depth + _EPS:
+            raise ValueError(
+                f"Preparation d'arete trop profonde : {depth:.3f} mm (chanfrein {chamfer} mm a "
+                f"{self.edge_chamfer_angle_deg:g} deg + arrondi {honing} mm), {_floor(max_depth)} mm "
+                f"maximum ({_EDGE_PREP_MAX_DEPTH:g} x {'demi-' if self.double_sided else ''}epaisseur"
+                f"{' : plaquette reversible, preparee sur les deux faces' if self.double_sided else ''})."
+            )
 
     def _resolve_hole(self) -> None:
         if self.hole_style == "none":
@@ -226,11 +299,17 @@ class InsertParams:
 
         m = _HOLE_CLEARANCE_MARGIN_MM
         ic = self.inscribed_diameter_mm
-        top_r = ic / 2.0
-        bottom_r = self.bottom_inscribed_diameter_mm / 2.0
-        bore_limit = min(top_r, bottom_r) - m
+        # La preparation d'arete (chanfrein + arrondi, mesuree sur la face) doit
+        # tenir entre l'arete et le trou : le trou par defaut, generique, lui
+        # laisse la place ; un trou explicite qui ne la laisse pas est refuse.
+        prep = self.edge_chamfer_mm + self.edge_honing_mm
+        top_room = ic / 2.0 - m - prep
+        bottom_room = self.bottom_inscribed_diameter_mm / 2.0 - m - (prep if self.double_sided else 0.0)
+        bore_limit = min(top_room, bottom_room)
         countersunk = self.hole_style in ("countersunk_one", "countersunk_both")
-        cs_limit = (top_r if self.hole_style == "countersunk_one" else min(top_r, bottom_r)) - m
+        cs_limit = top_room if self.hole_style == "countersunk_one" else bore_limit
+        margin = f"marge {m} mm au bord" + (f" + {prep:g} mm de preparation d'arete" if prep else "")
+        bottom_r = self.bottom_inscribed_diameter_mm / 2.0
 
         if self.hole_diameter_mm is None:
             d = DEFAULT_HOLE_RATIO[self.kind] * ic
@@ -245,14 +324,14 @@ class InsertParams:
             if d < _MIN_HOLE_DIAMETER_MM:
                 raise ValueError(
                     f"Pas assez de place pour un trou de fixation (cercle inscrit {ic:.2f} mm, "
-                    f"face d'appui {2 * bottom_r:.2f} mm) : utilisez --hole-style none."
+                    f"face d'appui {2 * bottom_r:.2f} mm, {margin}) : utilisez --hole-style none."
                 )
             self.hole_diameter_mm = d
         elif self.hole_diameter_mm / 2.0 > bore_limit + _EPS:
             raise ValueError(
                 f"Trou de {self.hole_diameter_mm} mm trop grand : {_floor(2 * bore_limit, 2)} mm "
                 f"maximum (cercle inscrit {ic:.2f} mm, face d'appui {2 * bottom_r:.2f} mm, "
-                f"marge {m} mm au bord)."
+                f"{margin})."
             )
 
         if not countersunk:
@@ -272,7 +351,8 @@ class InsertParams:
             if explicit_cs:
                 raise ValueError(
                     f"Fraisure de {self.countersink_diameter_mm} mm trop grande : "
-                    f"{_floor(2 * limit, 2)} mm maximum (bord de la plaquette a {2 * cs_limit:.2f} mm, "
+                    f"{_floor(2 * limit, 2)} mm maximum (bord de la plaquette a {2 * cs_limit:.2f} mm "
+                    f"avec la {margin}, "
                     f"profondeur limitee a {_COUNTERSINK_MAX_DEPTH[self.hole_style]:g} x epaisseur "
                     f"a {self.countersink_angle_deg:g} deg)."
                 )

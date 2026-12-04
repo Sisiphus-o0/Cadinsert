@@ -115,8 +115,46 @@ def test_non_standard_codes_are_flagged():
     assert parse_designation("PNMN090408").notes == []
 
 
+@pytest.mark.parametrize("designation, candidates", [
+    ("CCMT040102", ("3.969", "4.763")),
+    ("WCMT030204", ("4.763", "5.556")),
+    ("SCMT040102", ("3.969", "4.763")),
+])
+def test_ambiguous_size_code_is_flagged(designation, candidates):
+    d = parse_designation(designation)
+    assert d.inscribed_diameter_mm == pytest.approx(float(candidates[0]), abs=1e-3)
+    assert len(d.notes) == 1
+    note = d.notes[0]
+    assert "ambigu" in note and "--size" in note
+    assert all(c in note for c in candidates)
+
+
+def test_round_corner_codes():
+    d = parse_designation("RCMT1204MO")  # lettre O, graphie de certains catalogues
+    assert d.corner_code == "M0" and d.size_mm == 12.0 and d.notes == []
+    d = parse_designation("RCMT120412")  # rayon de bec sans objet sur une ronde
+    assert d.corner_radius_mm == 0.0
+    assert any("sans objet" in n for n in d.notes)
+
+
+def test_m0_is_reserved_to_round_inserts():
+    with pytest.raises(ValueError, match="reserve aux plaquettes rondes"):
+        parse_designation("CNMG1204M0")
+
+
+def test_manufacturer_code_is_filename_safe():
+    assert parse_designation("CNMG120408-MF.2").manufacturer_code == "MF.2"
+    with pytest.raises(ValueError, match="Code fabricant invalide"):
+        parse_designation("CNMG120408-PM/4325")
+
+
+def test_unknown_code_message():
+    with pytest.raises(ValueError, match="Code d'angle de depouille inconnu: 'O'"):
+        parse_designation("COMG120408")
+
+
 @pytest.mark.parametrize("bad", ["", "CNM120408", "CNMG12040", "ZNMG120408", "CNMG120408XX",
-                                 "CNMG12T908", "CNMX120408", "CNMG120408MA"])
+                                 "CNMG12T908", "CNMX120408", "CNMG120408MA", "CNMG1204M0"])
 def test_parse_invalid_raises(bad):
     with pytest.raises(ValueError):
         parse_designation(bad)

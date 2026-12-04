@@ -36,8 +36,10 @@ def test_default_hole_stays_inside_insert(shape, fixing):
 
 def test_resolved_is_idempotent_and_silent_the_second_time():
     for designation in ("CNMG120408", "CCMT09T304", "TCMT16T308T", "RCMT1204M0", "WNMG080408",
-                        "VBMT160408", "SNMU120408"):
-        once = P(designation).resolved()
+                        "VBMT160408", "SNMU120408", "SPMR120304E", "CCMT09T304S", "SCMT120408E"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # ajustements de la 1re resolution
+            once = P(designation).resolved()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             twice = once.resolved()
@@ -116,3 +118,48 @@ def test_double_sided():
     assert P("CNMG120408").double_sided
     assert not P("CNMM120408").double_sided      # brise-copeaux une face
     assert not P("CCMT09T304").double_sided      # positive
+
+
+def test_edge_preparation_dropped_when_corner_radius_below_clearance_inset():
+    # SPMR120304 : rayon 0.4 < 3.18 x tan(11deg) = 0.62 mm.
+    with pytest.warns(UserWarning, match="inferieur au retrait de depouille"):
+        p = P("SPMR120304E").resolved()
+    assert p.edge_honing_mm == 0 and p.edge_chamfer_mm == 0
+    # Rayon 0.8 > 0.62 : l'arrondi est garde.
+    assert P("SPMR120308E").resolved().edge_honing_mm > 0
+
+
+def test_round_insert_ignores_corner_radius():
+    with pytest.warns(UserWarning, match="sans objet"):
+        p = replace(P("RCMT1204M0"), corner_radius_mm=0.8).resolved()
+    assert p.corner_radius_mm == 0.0
+    # Pas de faux positif "rayon < retrait" sur une ronde.
+    assert P("RCMT1204M0E").resolved().edge_honing_mm > 0
+
+
+@pytest.mark.parametrize("designation, override, message", [
+    # Trou explicite qui ne laisse pas la place au chanfrein explicite.
+    ("CNMA120408", {"edge_chamfer_mm": 3.6, "edge_chamfer_angle_deg": 10.0, "hole_diameter_mm": 5.08},
+     "trop grand"),
+    # Sans trou : le chanfrein ne doit pas atteindre le centre.
+    ("CNMN120408", {"edge_chamfer_mm": 6.2, "edge_chamfer_angle_deg": 5.0}, "trop large"),
+    # Plaquette reversible : les deux faces sont preparees.
+    ("CNMA120408", {"edge_chamfer_mm": 1.5, "edge_chamfer_angle_deg": 70.0}, "trop profonde"),
+])
+def test_explicit_edge_preparation_must_fit(designation, override, message):
+    with pytest.raises(ValueError, match=message):
+        replace(P(designation), **override).resolved()
+
+
+def test_default_hole_leaves_room_for_edge_preparation():
+    # Le trou par defaut, generique, cede la place a la preparation d'arete.
+    with pytest.warns(UserWarning, match="Diametre de trou par defaut reduit"):
+        p = replace(P("CNMA120408"), edge_chamfer_mm=3.6, edge_chamfer_angle_deg=10.0).resolved()
+    assert p.hole_diameter_mm / 2 + 0.3 + 3.6 <= p.inscribed_diameter_mm / 2 + 1e-9
+    # Petit parallelogramme fraise : le chanfrein du code T tient entre l'arete et
+    # la fraisure par defaut.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        q = milling_params_from_designation(parse_designation("KNMT040100T")).resolved()
+    assert q.edge_chamfer_mm == 0.15
+    assert q.countersink_diameter_mm / 2 + 0.3 + 0.15 <= q.inscribed_diameter_mm / 2 + 1e-9

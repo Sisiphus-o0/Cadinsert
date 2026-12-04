@@ -26,22 +26,24 @@ def _add_override_args(sp: argparse.ArgumentParser) -> None:
         "designation",
         nargs="?",
         help="Designation ISO 1832 (ex: CNMG120408, CCMT09T304, RCMT1204M0, CNMG120408-PM). "
-        "Optionnelle si --shape et les cotes sont fournis explicitement.",
+        "Optionnelle si --shape et les cotes sont fournis explicitement (--shape et designation "
+        "sont exclusifs).",
     )
     sp.add_argument("--kind", choices=["turning", "milling"], default="turning",
                      help="Famille d'insert (defaut: turning). 'milling' elargit le trou par defaut.")
     sp.add_argument("--shape", choices=sorted(SHAPES), help="Code de forme (lettre ISO), "
-                     "requis si aucune designation n'est fournie.")
-    sp.add_argument("--n-sides", type=int, help="Nb de cotes (formes 'regular' "
-                     "personnalisees, ex. heptagone).")
+                     "requis si aucune designation n'est fournie, refuse sinon.")
+    sp.add_argument("--n-sides", type=int, help="Nb de cotes (formes 'regular' seulement : "
+                     "S, P, H, O personnalisees, ex. heptagone).")
     sp.add_argument("--angle", type=float, help="Angle caracteristique en degres "
-                     "(losange/trigone), surcharge la table ISO.")
-    sp.add_argument("--ratio", type=float, help="Rapport longueur/largeur (forme rectangle).")
+                     "(losanges et parallelogrammes, trigone W seulement), surcharge la table ISO.")
+    sp.add_argument("--ratio", type=float, help="Rapport longueur/largeur (rectangle L seulement).")
     sp.add_argument("--size", type=float, help="Cote nominale en mm : diametre du cercle "
                      "inscrit (formes round/regular) ou longueur d'arete de coupe (autres formes ; "
                      "pour le trigone W, longueur d'un des 6 segments).")
     sp.add_argument("--thickness", type=float, help="Epaisseur en mm.")
-    sp.add_argument("--corner-radius", type=float, help="Rayon de bec en mm.")
+    sp.add_argument("--corner-radius", type=float, help="Rayon de bec en mm (sans objet pour une "
+                     "plaquette ronde).")
     sp.add_argument("--clearance-angle", type=float, help="Angle de depouille en degres "
                      "(0 = plaquette negative).")
 
@@ -98,7 +100,18 @@ _OVERRIDES = [
 ]
 
 
+# Options de forme : (attribut argparse, option, familles qui s'en servent).
+_SHAPE_OPTIONS = [
+    ("n_sides", "--n-sides", ("regular",)),
+    ("angle", "--angle", ("rhombus", "trigon")),
+    ("ratio", "--ratio", ("rectangle",)),
+]
+
+
 def _params_from_args(args: argparse.Namespace) -> InsertParams:
+    if args.designation and args.shape:
+        raise ValueError("--shape ne s'utilise que sans designation (la forme est la 1re lettre de "
+                         "la designation).")
     if args.designation:
         d = parse_designation(args.designation)
         params = (
@@ -108,14 +121,16 @@ def _params_from_args(args: argparse.Namespace) -> InsertParams:
         )
     else:
         if not args.shape:
-            raise SystemExit("Erreur: fournissez une designation ISO 1832, ou --shape "
-                              "avec --size/--thickness/--corner-radius/--clearance-angle.")
-        missing = [n for n, v in (("--size", args.size), ("--thickness", args.thickness),
-                                   ("--corner-radius", args.corner_radius),
-                                   ("--clearance-angle", args.clearance_angle)) if v is None]
-        if missing:
-            raise SystemExit(f"Erreur: sans designation, ces options sont requises: {', '.join(missing)}")
+            raise ValueError("fournissez une designation ISO 1832, ou --shape avec "
+                             "--size/--thickness/--corner-radius/--clearance-angle.")
         shape = SHAPES[args.shape]
+        required = [("--size", args.size), ("--thickness", args.thickness),
+                    ("--clearance-angle", args.clearance_angle)]
+        if shape["family"] != "round":
+            required.append(("--corner-radius", args.corner_radius))
+        missing = [n for n, v in required if v is None]
+        if missing:
+            raise ValueError(f"sans designation, ces options sont requises: {', '.join(missing)}")
         params = InsertParams(
             label=args.shape,
             shape_family=shape["family"],
@@ -124,10 +139,15 @@ def _params_from_args(args: argparse.Namespace) -> InsertParams:
             ratio=shape.get("ratio"),
             size_mm=args.size,
             thickness_mm=args.thickness,
-            corner_radius_mm=args.corner_radius,
+            corner_radius_mm=args.corner_radius if args.corner_radius is not None else 0.0,
             clearance_angle_deg=args.clearance_angle,
             kind=args.kind,
         )
+
+    for attr, option, families in _SHAPE_OPTIONS:
+        if getattr(args, attr) is not None and params.shape_family not in families:
+            raise ValueError(f"{option} est sans effet sur la forme {params.shape_family} "
+                             f"(reserve a : {', '.join(families)}).")
 
     overrides = {
         field: getattr(args, attr)
@@ -221,7 +241,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "selon la norme ISO 1832.",
     )
     parser.add_argument("--debug", action="store_true",
-                        help="Affiche la trace complete en cas d'erreur de construction.")
+                        help="Affiche la trace complete en cas d'erreur.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     gen = sub.add_parser("generate", help="Genere un fichier .step pour une plaquette.")
@@ -248,6 +268,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return args.func(args)
         except (ValueError, OSError) as e:
+            if args.debug:
+                raise
             print(f"Erreur: {e}", file=sys.stderr)
             return 1
         except Exception as e:  # echec du noyau OCCT
