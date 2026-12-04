@@ -4,43 +4,67 @@ mode de saisie (designation ISO decodee, ou options CLI explicites).
 C'est cette structure, et non la designation brute, que consomme le
 constructeur de solide (`solid.py`). Cela permet de partir d'une
 designation ISO 1832 puis de surcharger n'importe quelle cote via la CLI
-(--ic, --thickness, --hole-diameter, ...).
+(--size, --thickness, --hole-diameter, ...).
+
+`InsertParams.resolved()` valide les parametres (ValueError avec un message
+explicite) et calcule les valeurs derivees (trou, fraisure, brise-copeaux)
+en garantissant qu'elles tiennent dans la plaquette.
 """
 
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, replace
 
 from .iso1832 import SHAPES, Designation
+from .polygons import inscribed_diameter, max_corner_radius
 
-# Rapport diametre de fraisure / diametre d'alesage (voir solid.py::_hole_cutter).
-# Partage ici pour pouvoir verifier le degagement avec le brise-copeaux.
+SHAPE_FAMILIES = ("round", "regular", "triangle", "trigon", "rhombus", "rectangle")
+HOLE_STYLES = ("none", "plain", "countersunk_one", "countersunk_both")
+CHIPBREAKER_STYLES = ("none", "one", "both")
+COUNTERSINK_PROFILES = ("conical", "curved")
+KINDS = ("turning", "milling")
+
+# Diametre de trou par defaut, en fraction du cercle inscrit (IC).
+# Tournage : CNMG1204 (IC 12.7) -> 5.08 mm, catalogue 5.16 mm.
+# Fraisage : trou proportionnellement plus large.
+DEFAULT_HOLE_RATIO = {"turning": 0.40, "milling": 0.45}
+_MIN_HOLE_DIAMETER_MM = 1.0
+
+# Rapport diametre de fraisure / diametre d'alesage, par defaut.
 COUNTERSINK_DIAMETER_RATIO = 1.7
+# Profondeur maximale d'une fraisure, en fraction de l'epaisseur, pour
+# conserver une partie cylindrique a l'alesage.
+_COUNTERSINK_MAX_DEPTH = {"countersunk_one": 0.6, "countersunk_both": 0.35}
+_COUNTERSINK_ANGLE_RANGE = (20.0, 150.0)
 
-# Marge de securite entre le bord de la fraisure/trou et le debut de la
-# gorge de brise-copeaux, pour eviter une intersection en biseau qui
-# produirait un fouillis de micro-facettes (visible comme un chanfrein
-# "bombe" et des rainures mal formees).
+# Marge entre le bord du trou/de la fraisure et l'arete de la plaquette ou
+# le debut de la gorge de brise-copeaux : evite une intersection en biseau
+# (fraisure qui entame l'arete de coupe, micro-facettes).
 _HOLE_CLEARANCE_MARGIN_MM = 0.3
 _MIN_CHIPBREAKER_WIDTH_MM = 0.3
 _MIN_CHIPBREAKER_LAND_MM = 0.2
+# Profondeur maximale de gorge, en fraction de l'epaisseur.
+_CHIPBREAKER_MAX_DEPTH = {"one": 0.6, "both": 0.35}
+_MAX_CLEARANCE_ANGLE_DEG = 45.0
+_MIN_BOTTOM_INRADIUS_MM = 0.5
+
+_EPS = 1e-9
 
 
-def _nominal_inradius_mm(shape_family: str, size_mm: float, angle_deg: float | None) -> float:
-    """Distance nominale du centre au bord (avant conge/depouille), pour
-    verifier qu'une gorge de brise-copeaux erodee de `land+width` reste bien
-    en dehors du trou/de la fraisure centrale."""
-    if shape_family in ("round", "regular"):
-        return size_mm / 2.0  # size_mm = IC (diametre du cercle inscrit)
-    if shape_family in ("triangle", "trigon"):
-        return size_mm / (2.0 * math.sqrt(3.0))
-    if shape_family == "rhombus":
-        assert angle_deg is not None
-        return size_mm * math.sin(math.radians(angle_deg)) / 2.0
-    if shape_family == "rectangle":
-        return size_mm / 2.0  # size_mm = petit cote
-    raise ValueError(f"Famille de forme inconnue: {shape_family!r}")
+def _floor(value: float, digits: int = 3) -> float:
+    """Arrondi par defaut : une cote reduite pour tenir dans une limite ne
+    doit pas la redepasser a cause de l'arrondi."""
+    factor = 10 ** digits
+    return math.floor(value * factor + _EPS) / factor
+
+
+@dataclass(frozen=True)
+class HoleGeometry:
+    bore_radius: float
+    countersink_radius: float  # = bore_radius sans fraisure
+    countersink_depth: float   # 0 sans fraisure
 
 
 @dataclass
@@ -69,60 +93,302 @@ class InsertParams:
 
     edge_honing_mm: float = 0.0
     edge_chamfer_mm: float = 0.0
-    edge_chamfer_angle_deg: float = 20.0
+    edge_chamfer_angle_deg: float = 20.0  # inclinaison du chanfrein par rapport a la face de coupe
 
+    countersink_diameter_mm: float | None = None  # defaut : COUNTERSINK_DIAMETER_RATIO x trou
+    kind: str = "turning"        # "turning" | "milling" (influe sur le trou par defaut)
+
+    # -- grandeurs derivees ---------------------------------------------------
+    @property
+    def inscribed_diameter_mm(self) -> float:
+        """Cercle inscrit de la face de coupe (face du haut)."""
+        return inscribed_diameter(self.shape_family, size_mm=self.size_mm, angle_deg=self.angle_deg,
+                                  n=self.n, ratio=self.ratio)
+
+    @property
+    def clearance_inset_mm(self) -> float:
+        """Retrait du contour de la face d'appui par rapport a la face de coupe."""
+        return self.thickness_mm * math.tan(math.radians(self.clearance_angle_deg))
+
+    @property
+    def bottom_inscribed_diameter_mm(self) -> float:
+        """Cercle inscrit de la face d'appui (face du bas), plus petite si depouille > 0."""
+        return self.inscribed_diameter_mm - 2.0 * self.clearance_inset_mm
+
+    @property
+    def double_sided(self) -> bool:
+        """Plaquette reversible (negative, aretes de coupe sur les deux faces)."""
+        return (
+            self.clearance_angle_deg == 0
+            and self.chipbreaker_style != "one"
+            and self.hole_style != "countersunk_one"
+        )
+
+    def hole_geometry(self) -> HoleGeometry | None:
+        """Geometrie du trou, a appeler sur des parametres resolus."""
+        if self.hole_style == "none" or not self.hole_diameter_mm:
+            return None
+        r = self.hole_diameter_mm / 2.0
+        if self.hole_style == "plain":
+            return HoleGeometry(r, r, 0.0)
+        cs_d = self.countersink_diameter_mm or self.hole_diameter_mm * COUNTERSINK_DIAMETER_RATIO
+        cs_r = cs_d / 2.0
+        depth = (cs_r - r) / math.tan(math.radians(self.countersink_angle_deg / 2.0))
+        return HoleGeometry(r, cs_r, depth)
+
+    # -- validation ------------------------------------------------------------
+    def validate(self) -> None:
+        """Verifie la coherence des parametres ; leve ValueError sinon."""
+        errors: list[str] = []
+
+        def check(cond: bool, msg: str) -> None:
+            if not cond:
+                errors.append(msg)
+
+        check(self.shape_family in SHAPE_FAMILIES, f"famille de forme inconnue: {self.shape_family!r}")
+        if self.shape_family == "regular":
+            check(self.n is not None and self.n >= 3, "polygone regulier : au moins 3 cotes (--n-sides)")
+        if self.shape_family == "rhombus":
+            check(self.angle_deg is not None and 0 < self.angle_deg < 180,
+                  "losange : angle (--angle) entre 0 et 180 deg exclus")
+        if self.shape_family == "trigon":
+            check(self.angle_deg is not None and 60 < self.angle_deg < 180,
+                  "trigone : angle de pointe (--angle) entre 60 et 180 deg exclus")
+        if self.shape_family == "rectangle":
+            check(self.ratio is not None and self.ratio > 0, "rectangle : rapport (--ratio) > 0")
+        check(self.size_mm > 0, f"taille (--size) > 0 attendue, recu {self.size_mm}")
+        check(self.thickness_mm > 0, f"epaisseur (--thickness) > 0 attendue, recu {self.thickness_mm}")
+        check(self.corner_radius_mm >= 0, f"rayon de bec >= 0 attendu, recu {self.corner_radius_mm}")
+        check(0 <= self.clearance_angle_deg < _MAX_CLEARANCE_ANGLE_DEG,
+              f"angle de depouille entre 0 et {_MAX_CLEARANCE_ANGLE_DEG:g} deg attendu, "
+              f"recu {self.clearance_angle_deg}")
+        check(self.hole_style in HOLE_STYLES, f"style de trou inconnu: {self.hole_style!r}")
+        check(self.countersink_profile in COUNTERSINK_PROFILES,
+              f"profil de fraisure inconnu: {self.countersink_profile!r}")
+        check(self.chipbreaker_style in CHIPBREAKER_STYLES,
+              f"style de brise-copeaux inconnu: {self.chipbreaker_style!r}")
+        check(self.kind in KINDS, f"famille d'insert inconnue: {self.kind!r}")
+        check(self.hole_diameter_mm is None or self.hole_diameter_mm > 0,
+              f"diametre de trou > 0 attendu, recu {self.hole_diameter_mm}")
+        lo, hi = _COUNTERSINK_ANGLE_RANGE
+        check(lo <= self.countersink_angle_deg <= hi,
+              f"angle de fraisure entre {lo:g} et {hi:g} deg attendu, recu {self.countersink_angle_deg}")
+        if self.countersink_diameter_mm is not None and self.hole_diameter_mm is not None:
+            check(self.countersink_diameter_mm > self.hole_diameter_mm,
+                  "diametre de fraisure superieur au diametre du trou attendu")
+        for value, name in ((self.chipbreaker_land_mm, "terre de brise-copeaux"),
+                            (self.chipbreaker_width_mm, "largeur de brise-copeaux"),
+                            (self.chipbreaker_depth_mm, "profondeur de brise-copeaux")):
+            check(value is None or value > 0, f"{name} > 0 attendue, recu {value}")
+        check(self.edge_honing_mm >= 0, f"arrondi d'arete >= 0 attendu, recu {self.edge_honing_mm}")
+        check(self.edge_chamfer_mm >= 0, f"chanfrein d'arete >= 0 attendu, recu {self.edge_chamfer_mm}")
+        check(0 < self.edge_chamfer_angle_deg < 90,
+              f"angle de chanfrein entre 0 et 90 deg exclus attendu, recu {self.edge_chamfer_angle_deg}")
+        if errors:
+            raise ValueError("Parametres invalides :\n  - " + "\n  - ".join(errors))
+
+        r_max = max_corner_radius(self.shape_family, size_mm=self.size_mm, angle_deg=self.angle_deg,
+                                  n=self.n, ratio=self.ratio)
+        if self.corner_radius_mm >= r_max:
+            raise ValueError(
+                f"Rayon de bec de {self.corner_radius_mm} mm trop grand pour cette forme "
+                f"(maximum {_floor(0.99 * r_max, 2)} mm)."
+            )
+        if self.bottom_inscribed_diameter_mm / 2.0 < _MIN_BOTTOM_INRADIUS_MM:
+            raise ValueError(
+                f"Depouille de {self.clearance_angle_deg} deg trop forte pour une epaisseur de "
+                f"{self.thickness_mm} mm : la face d'appui disparait."
+            )
+
+    # -- resolution ------------------------------------------------------------
     def resolved(self) -> "InsertParams":
-        """Retourne une copie avec les valeurs par defaut derivees calculees
-        (diametre de trou, cotes de brise-copeaux) quand elles ne sont pas
-        deja fixees explicitement.
+        """Retourne une copie validee, avec les valeurs derivees (trou, fraisure,
+        brise-copeaux) calculees quand elles ne sont pas fixees explicitement.
+
+        Une valeur explicite qui ne tient pas dans la plaquette leve ValueError ;
+        une valeur par defaut est reduite pour tenir (avec avertissement si
+        l'element est supprime ou reduit sensiblement). Idempotent.
         """
         p = replace(self)
-        if p.hole_style != "none" and p.hole_diameter_mm is None:
-            # Ratio usuel constructeur : trou ~ 35% de la cote nominale.
-            p.hole_diameter_mm = round(p.size_mm * 0.35, 2)
-        if p.chipbreaker_style != "none":
-            if p.chipbreaker_land_mm is None:
-                p.chipbreaker_land_mm = max(0.3, round(p.size_mm * 0.10, 2))
-            if p.chipbreaker_width_mm is None:
-                p.chipbreaker_width_mm = max(0.5, round(p.size_mm * 0.18, 2))
-            if p.chipbreaker_depth_mm is None:
-                p.chipbreaker_depth_mm = max(0.05, round(p.thickness_mm * 0.08, 3))
-            p._clamp_chipbreaker_to_hole()
+        p.validate()
+        p._resolve_hole()
+        p._resolve_chipbreaker()
         return p
 
-    def _clamp_chipbreaker_to_hole(self) -> None:
-        """Reduit (ou desactive) la gorge de brise-copeaux si elle empieterait
-        sur le trou/la fraisure centrale, ce qui produirait sinon une
-        intersection degeneree (chanfrein "bombe", micro-facettes)."""
-        if self.hole_style == "none" or not self.hole_diameter_mm:
+    def _resolve_hole(self) -> None:
+        if self.hole_style == "none":
+            if self.hole_diameter_mm is not None or self.countersink_diameter_mm is not None:
+                warnings.warn("Diametre de trou/fraisure ignore : la plaquette n'a pas de trou.",
+                              stacklevel=4)
+            self.hole_diameter_mm = None
+            self.countersink_diameter_mm = None
             return
-        if self.hole_style in ("countersunk_one", "countersunk_both"):
-            hole_extent_radius = self.hole_diameter_mm * COUNTERSINK_DIAMETER_RATIO / 2.0
+
+        m = _HOLE_CLEARANCE_MARGIN_MM
+        ic = self.inscribed_diameter_mm
+        top_r = ic / 2.0
+        bottom_r = self.bottom_inscribed_diameter_mm / 2.0
+        bore_limit = min(top_r, bottom_r) - m
+        countersunk = self.hole_style in ("countersunk_one", "countersunk_both")
+        cs_limit = (top_r if self.hole_style == "countersunk_one" else min(top_r, bottom_r)) - m
+
+        if self.hole_diameter_mm is None:
+            d = DEFAULT_HOLE_RATIO[self.kind] * ic
+            d_max = 2.0 * bore_limit
+            if countersunk and self.countersink_diameter_mm is None:
+                d_max = min(d_max, 2.0 * cs_limit / COUNTERSINK_DIAMETER_RATIO)
+            if d > d_max + _EPS:
+                d = d_max
+                warnings.warn(f"Diametre de trou par defaut reduit a {_floor(d, 2)} mm pour tenir "
+                              "dans la plaquette.", stacklevel=4)
+            d = _floor(d, 2)
+            if d < _MIN_HOLE_DIAMETER_MM:
+                raise ValueError(
+                    f"Pas assez de place pour un trou de fixation (cercle inscrit {ic:.2f} mm, "
+                    f"face d'appui {2 * bottom_r:.2f} mm) : utilisez --hole-style none."
+                )
+            self.hole_diameter_mm = d
+        elif self.hole_diameter_mm / 2.0 > bore_limit + _EPS:
+            raise ValueError(
+                f"Trou de {self.hole_diameter_mm} mm trop grand : {_floor(2 * bore_limit, 2)} mm "
+                f"maximum (cercle inscrit {ic:.2f} mm, face d'appui {2 * bottom_r:.2f} mm, "
+                f"marge {m} mm au bord)."
+            )
+
+        if not countersunk:
+            if self.countersink_diameter_mm is not None:
+                warnings.warn("Diametre de fraisure ignore : trou sans fraisure.", stacklevel=4)
+            self.countersink_diameter_mm = None
+            return
+
+        r = self.hole_diameter_mm / 2.0
+        tan_half = math.tan(math.radians(self.countersink_angle_deg / 2.0))
+        max_depth = _COUNTERSINK_MAX_DEPTH[self.hole_style] * self.thickness_mm
+        depth_limit = r + max_depth * tan_half  # rayon max a profondeur max
+        explicit_cs = self.countersink_diameter_mm is not None
+        cs_r = self.countersink_diameter_mm / 2.0 if explicit_cs else r * COUNTERSINK_DIAMETER_RATIO
+        limit = min(cs_limit, depth_limit)
+        if cs_r > limit + _EPS:
+            if explicit_cs:
+                raise ValueError(
+                    f"Fraisure de {self.countersink_diameter_mm} mm trop grande : "
+                    f"{_floor(2 * limit, 2)} mm maximum (bord de la plaquette a {2 * cs_limit:.2f} mm, "
+                    f"profondeur limitee a {_COUNTERSINK_MAX_DEPTH[self.hole_style]:g} x epaisseur "
+                    f"a {self.countersink_angle_deg:g} deg)."
+                )
+            if cs_limit < depth_limit:
+                warnings.warn(f"Fraisure reduite a {_floor(2 * limit, 2)} mm pour rester dans la "
+                              "plaquette.", stacklevel=4)
+            cs_r = limit
+        if cs_r - r < 0.05:
+            raise ValueError(
+                f"Pas de place pour une fraisure autour d'un trou de {self.hole_diameter_mm} mm : "
+                "reduisez --hole-diameter ou utilisez --hole-style plain."
+            )
+        self.countersink_diameter_mm = _floor(2.0 * cs_r, 3)
+
+    def _hole_extents(self) -> tuple[float, float]:
+        """Rayon occupe par le trou/la fraisure sur la face du haut et du bas."""
+        hg = self.hole_geometry()
+        if hg is None:
+            return 0.0, 0.0
+        top = hg.countersink_radius if self.hole_style in ("countersunk_one", "countersunk_both") \
+            else hg.bore_radius
+        bottom = hg.countersink_radius if self.hole_style == "countersunk_both" else hg.bore_radius
+        return top, bottom
+
+    def _resolve_chipbreaker(self) -> None:
+        if self.chipbreaker_style == "none":
+            if any(v is not None for v in (self.chipbreaker_land_mm, self.chipbreaker_width_mm,
+                                           self.chipbreaker_depth_mm)):
+                warnings.warn("Cotes de brise-copeaux ignorees : pas de brise-copeaux.", stacklevel=4)
+            self.chipbreaker_land_mm = self.chipbreaker_width_mm = self.chipbreaker_depth_mm = None
+            return
+
+        ic = self.inscribed_diameter_mm
+        explicit_land = self.chipbreaker_land_mm is not None
+        explicit_width = self.chipbreaker_width_mm is not None
+
+        max_depth = _CHIPBREAKER_MAX_DEPTH[self.chipbreaker_style] * self.thickness_mm
+        if self.chipbreaker_depth_mm is None:
+            depth = min(max(0.05, round(self.thickness_mm * 0.08, 3)), _floor(max_depth))
+        elif self.chipbreaker_depth_mm > max_depth + _EPS:
+            raise ValueError(
+                f"Gorge de brise-copeaux de {self.chipbreaker_depth_mm} mm trop profonde : "
+                f"{_floor(max_depth)} mm maximum ({_CHIPBREAKER_MAX_DEPTH[self.chipbreaker_style]:g} "
+                "x epaisseur)."
+            )
         else:
-            hole_extent_radius = self.hole_diameter_mm / 2.0
-        clearance_needed = hole_extent_radius + _HOLE_CLEARANCE_MARGIN_MM
+            depth = self.chipbreaker_depth_mm
 
-        inradius = _nominal_inradius_mm(self.shape_family, self.size_mm, self.angle_deg)
-        max_erosion = inradius - clearance_needed
+        # Sur la face de coupe d'une plaquette positive, le flanc rentre de
+        # depth*tan(depouille) sur la hauteur de la gorge : la terre doit etre
+        # plus large, sinon la gorge debouche sur le flanc et detache la bordure.
+        min_land = _MIN_CHIPBREAKER_LAND_MM + depth * math.tan(math.radians(self.clearance_angle_deg))
+        # La preparation d'arete (chanfrein, arrondi) doit rester sur la terre.
+        min_land = max(min_land, self.edge_chamfer_mm + self.edge_honing_mm + 0.1)
+        if explicit_land and self.chipbreaker_land_mm < min_land - _EPS:
+            raise ValueError(
+                f"Terre de brise-copeaux de {self.chipbreaker_land_mm} mm trop etroite : "
+                f"{math.ceil(min_land * 1000) / 1000} mm minimum (gorge de {depth} mm a "
+                f"{self.clearance_angle_deg:g} deg de depouille : la gorge ne doit pas deboucher sur "
+                "le flanc ; et la preparation d'arete doit tenir sur la terre)."
+            )
+        land = self.chipbreaker_land_mm if explicit_land else max(min_land, round(ic * 0.10, 2), 0.3)
+        width = self.chipbreaker_width_mm if explicit_width else max(0.5, round(ic * 0.18, 2))
 
-        land = self.chipbreaker_land_mm or 0.0
-        width = self.chipbreaker_width_mm or 0.0
-        if land + width <= max_erosion:
-            return  # deja assez de degagement
+        # Erosion maximale (terre + largeur) laissant un plateau autour du trou,
+        # mesuree depuis le contour de chaque face portant une gorge.
+        m = _HOLE_CLEARANCE_MARGIN_MM
+        top_ext, bottom_ext = self._hole_extents()
+        max_erosion = ic / 2.0 - top_ext - m
+        if self.chipbreaker_style == "both":
+            max_erosion = min(max_erosion, self.bottom_inscribed_diameter_mm / 2.0 - bottom_ext - m)
 
-        if max_erosion <= _MIN_CHIPBREAKER_LAND_MM + _MIN_CHIPBREAKER_WIDTH_MM:
-            # Pas assez de place pour une gorge exploitable : on la retire.
-            self.chipbreaker_style = "none"
-            self.chipbreaker_land_mm = None
-            self.chipbreaker_width_mm = None
-            self.chipbreaker_depth_mm = None
-            return
+        def too_big(detail: str) -> ValueError:
+            return ValueError(
+                f"Brise-copeaux trop large (terre {land} mm + largeur {width} mm) : {detail} "
+                f"({_floor(max(max_erosion, 0.0), 2)} mm disponibles entre l'arete et "
+                f"{'le trou' if top_ext else 'le centre'})."
+            )
 
-        width = max(_MIN_CHIPBREAKER_WIDTH_MM, max_erosion - land)
-        if land + width > max_erosion:
-            land = max(_MIN_CHIPBREAKER_LAND_MM, max_erosion - width)
-        self.chipbreaker_land_mm = round(land, 3)
-        self.chipbreaker_width_mm = round(width, 3)
+        if land + width > max_erosion + _EPS:
+            if explicit_land and explicit_width:
+                raise too_big("reduisez --chipbreaker-land / --chipbreaker-width")
+            if max_erosion < min_land + _MIN_CHIPBREAKER_WIDTH_MM:
+                if explicit_land or explicit_width:
+                    raise too_big("pas de place pour une gorge")
+                warnings.warn(
+                    f"Brise-copeaux supprime : pas assez de place entre l'arete et le trou "
+                    f"({_floor(max(max_erosion, 0.0), 2)} mm disponibles).", stacklevel=4,
+                )
+                self.chipbreaker_style = "none"
+                self.chipbreaker_land_mm = self.chipbreaker_width_mm = self.chipbreaker_depth_mm = None
+                return
+            # Seules les valeurs par defaut sont ajustees. Arrondis : la terre
+            # vers le haut (minimum a respecter), la largeur vers le bas.
+            if explicit_land:
+                width = _floor(max_erosion - land)
+                if width < _MIN_CHIPBREAKER_WIDTH_MM:
+                    raise too_big("reduisez --chipbreaker-land")
+            elif explicit_width:
+                land = _floor(max_erosion - width)
+                if land < min_land - _EPS:
+                    raise too_big("reduisez --chipbreaker-width")
+            else:
+                # Reduction proportionnelle de la terre et de la gorge.
+                k = max_erosion / (land + width)
+                land = max(min_land, land * k)
+                width = max_erosion - land
+                if width < _MIN_CHIPBREAKER_WIDTH_MM:
+                    width = _MIN_CHIPBREAKER_WIDTH_MM
+                    land = max(min_land, max_erosion - width)
+                land = math.ceil(land * 1000 - _EPS) / 1000
+                width = _floor(max_erosion - land) if land + width > max_erosion else _floor(width)
+
+        self.chipbreaker_land_mm = land
+        self.chipbreaker_width_mm = width
+        self.chipbreaker_depth_mm = depth
 
 
 EDGE_CONDITION_DEFAULTS = {
@@ -130,10 +396,18 @@ EDGE_CONDITION_DEFAULTS = {
     "E": {"edge_honing_mm": 0.03},
     "T": {"edge_chamfer_mm": 0.15, "edge_chamfer_angle_deg": 20.0},
     "S": {"edge_honing_mm": 0.02, "edge_chamfer_mm": 0.15, "edge_chamfer_angle_deg": 20.0},
+    # Double chanfrein : approxime par un chanfrein simple.
+    "K": {"edge_chamfer_mm": 0.15, "edge_chamfer_angle_deg": 20.0},
+    "P": {"edge_honing_mm": 0.02, "edge_chamfer_mm": 0.15, "edge_chamfer_angle_deg": 20.0},
 }
 
 
 def params_from_designation(d: Designation) -> InsertParams:
+    """Parametres d'une designation ISO decodee. Les approximations faites au
+    decodage (cotes hors table normalisee...) sont signalees par
+    avertissement."""
+    for note in d.notes:
+        warnings.warn(note, stacklevel=2)
     shape = SHAPES[d.shape_code]
     p = InsertParams(
         label=d.raw,
@@ -148,6 +422,11 @@ def params_from_designation(d: Designation) -> InsertParams:
         hole_style=d.hole_style,
         chipbreaker_style=d.chipbreaker_style,
     )
+    if d.countersink_angle_deg is not None:
+        p.countersink_angle_deg = d.countersink_angle_deg
+    if d.edge_condition_code in ("K", "P"):
+        warnings.warn(f"Etat d'arete {d.edge_condition_code!r} (double chanfrein) modelise par un "
+                      "chanfrein simple.", stacklevel=2)
     if d.edge_condition_code and d.edge_condition_code in EDGE_CONDITION_DEFAULTS:
         for k, v in EDGE_CONDITION_DEFAULTS[d.edge_condition_code].items():
             setattr(p, k, v)

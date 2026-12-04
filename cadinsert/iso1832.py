@@ -1,35 +1,52 @@
-"""Parsing de la designation ISO 1832 des plaquettes de tournage.
+"""Parsing de la designation ISO 1832 des plaquettes de coupe amovibles.
 
-Reference generale (norme ISO 1832 "Indexable inserts for cutting tools -
-Designation"). Les codes LETTRES (forme, angle de depouille, type de
-fixation/brise-copeaux, condition d'arete, sens de coupe) sont normalises
-et sans ambiguite : ils sont repris tels quels ci-dessous.
+Positions de la designation (norme ISO 1832) :
 
-Les codes NUMERIQUES (taille, epaisseur) derivent historiquement de series
-imperiales et varient legerement d'un fabricant a l'autre selon la forme.
-Ce module applique la convention "metrique directe" couramment documentee
-(le code correspond a la cote nominale en mm) : c'est une approximation
-raisonnable pour un desin generique, mais PAS une garantie de conformite
-catalogue constructeur. Utilisez les options --ic/--edge-length/--thickness
-de la CLI pour forcer des cotes exactes issues d'un catalogue.
+  1 forme, 2 angle de depouille, 3 classe de tolerance, 4 type de fixation /
+  brise-copeaux, 5 taille, 6 epaisseur, 7 rayon de bec -- obligatoires ;
+  8 etat d'arete, 9 sens de coupe -- optionnels. Un code fabricant libre
+  (geometrie de brise-copeaux, ex. "-PM") peut suivre apres un tiret : il
+  est conserve en metadonnee, sans effet geometrique.
 
-Le rayon de bec (position 8) suit en revanche une table numerique exacte
-et sans ambiguite (mm = code / 10), reprise telle quelle.
+Les codes LETTRES (positions 1-4, 8, 9) sont repris des tables de la norme.
+
+Taille (position 5) : le code est la partie entiere de la longueur d'arete
+de coupe "l" en mm (arrondie au dixieme). Les plaquettes standard ont un
+cercle inscrit (IC) pris dans une serie en pouces (6.35, 9.525, 12.7 ...) :
+le code est decode en retrouvant l'IC de cette serie qui donne la longueur
+codee. Exemples : C 12 -> IC 12.7 (l = 12.90) ; T 16 -> IC 9.525
+(l = 16.50) ; W 08 -> IC 12.7 (l = 8.69). Les plaquettes rondes metriques
+(rayon "M0") ont un diametre egal au code. Si aucun IC standard ne
+correspond, et pour les formes sans cercle inscrit significatif
+(rectangle L, parallelogrammes A/B/K), le code est pris comme une cote
+metrique directe, avec un avertissement.
+
+Epaisseur (position 6) : table normalisee (04 -> 4.76 mm, T3 -> 3.97 mm...).
+Un code numerique hors table est pris comme une cote metrique directe, avec
+un avertissement.
+
+Utilisez les options --size / --thickness / --hole-diameter de la CLI pour
+forcer des cotes exactes issues d'un catalogue.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
 import re
+from dataclasses import dataclass, field
 
+from .polygons import inscribed_diameter
+
+_INCH_MM = 25.4
 
 # ---------------------------------------------------------------------------
 # Position 1 : forme de la plaquette
 # ---------------------------------------------------------------------------
 # family: "round" | "regular" (polygone regulier a n cotes) | "rhombus"
-#         (losange/parallelogramme defini par angle aigu) | "rectangle"
-#         | "triangle" | "trigon" (triangle a coins alternes, approxime ici
-#         par un triangle equilateral -- limitation documentee au README)
+#         (losange defini par son angle aigu) | "rectangle" | "triangle"
+#         | "trigon" (hexagone a symetrie 3, voir polygons.trigon)
+# iso_size: False quand le code de taille ne peut pas etre rattache a la
+#         serie normalisee de cercles inscrits (cote metrique directe).
 SHAPES: dict[str, dict] = {
     "R": {"name": "Ronde", "family": "round"},
     "S": {"name": "Carree", "family": "regular", "n": 4},
@@ -40,12 +57,19 @@ SHAPES: dict[str, dict] = {
     "C": {"name": "Losange 80deg", "family": "rhombus", "angle": 80.0},
     "D": {"name": "Losange 55deg", "family": "rhombus", "angle": 55.0},
     "E": {"name": "Losange 75deg", "family": "rhombus", "angle": 75.0},
+    "F": {"name": "Losange 50deg", "family": "rhombus", "angle": 50.0},
     "M": {"name": "Losange 86deg", "family": "rhombus", "angle": 86.0},
     "V": {"name": "Losange 35deg", "family": "rhombus", "angle": 35.0},
-    "K": {"name": "Parallelogramme 55deg", "family": "rhombus", "angle": 55.0},
-    "A": {"name": "Parallelogramme 85deg", "family": "rhombus", "angle": 85.0},
-    "B": {"name": "Parallelogramme 82deg", "family": "rhombus", "angle": 82.0},
-    "L": {"name": "Rectangulaire", "family": "rectangle", "ratio": 2.0},
+    # Parallelogrammes : la designation ne fixe qu'une longueur d'arete, pas
+    # le second cote. Ils sont modelises en losange (cotes egaux) de meme
+    # angle -- approximation documentee au README.
+    "K": {"name": "Parallelogramme 55deg (modelise en losange)", "family": "rhombus",
+          "angle": 55.0, "iso_size": False},
+    "A": {"name": "Parallelogramme 85deg (modelise en losange)", "family": "rhombus",
+          "angle": 85.0, "iso_size": False},
+    "B": {"name": "Parallelogramme 82deg (modelise en losange)", "family": "rhombus",
+          "angle": 82.0, "iso_size": False},
+    "L": {"name": "Rectangulaire", "family": "rectangle", "ratio": 2.0, "iso_size": False},
     "W": {"name": "Trigone 80deg", "family": "trigon", "angle": 80.0},
 }
 
@@ -65,54 +89,83 @@ CLEARANCE_ANGLES: dict[str, float] = {
 }
 
 # ---------------------------------------------------------------------------
-# Position 3 : classe de tolerance -- metadata seulement, sans effet
+# Position 3 : classe de tolerance -- metadonnee seulement, sans effet
 # geometrique (les tolerances dimensionnelles ne sont pas modelisees).
 # ---------------------------------------------------------------------------
-TOLERANCE_CLASSES = {"A", "C", "E", "F", "G", "H", "J", "K", "L", "M", "U"}
+TOLERANCE_CLASSES = {"A", "C", "E", "F", "G", "H", "J", "K", "L", "M", "N", "U"}
 
 # ---------------------------------------------------------------------------
 # Position 4 : type (trou de fixation / brise-copeaux)
 # ---------------------------------------------------------------------------
 # hole: "none" | "plain" | "countersunk_one" | "countersunk_both"
 # chipbreaker: "none" | "one" | "both"
+# countersink_angle: angle (inclus) de fraisure retenu. La norme distingue
+#   les fraisures 40-60deg (W, T, Q, U) et 70-90deg (B, H, C, J) ; on retient
+#   la borne haute de chaque plage (fraisure la moins profonde).
+_CS_40_60 = 60.0
+_CS_70_90 = 90.0
 FIXING_TYPES: dict[str, dict] = {
     "N": {"hole": "none", "chipbreaker": "none"},
     "R": {"hole": "none", "chipbreaker": "one"},
     "F": {"hole": "none", "chipbreaker": "both"},
     "A": {"hole": "plain", "chipbreaker": "none"},
-    "B": {"hole": "countersunk_one", "chipbreaker": "none"},
-    "C": {"hole": "countersunk_both", "chipbreaker": "none"},
     "M": {"hole": "plain", "chipbreaker": "one"},
-    "H": {"hole": "countersunk_one", "chipbreaker": "one"},
     "G": {"hole": "plain", "chipbreaker": "both"},
-    "J": {"hole": "countersunk_both", "chipbreaker": "both"},
-    "T": {"hole": "countersunk_one", "chipbreaker": "none"},
-    "W": {"hole": "countersunk_one", "chipbreaker": "none"},
-    "Q": {"hole": "countersunk_both", "chipbreaker": "none"},
-    "U": {"hole": "countersunk_both", "chipbreaker": "both"},
+    "W": {"hole": "countersunk_one", "chipbreaker": "none", "countersink_angle": _CS_40_60},
+    "T": {"hole": "countersunk_one", "chipbreaker": "one", "countersink_angle": _CS_40_60},
+    "Q": {"hole": "countersunk_both", "chipbreaker": "none", "countersink_angle": _CS_40_60},
+    "U": {"hole": "countersunk_both", "chipbreaker": "both", "countersink_angle": _CS_40_60},
+    "B": {"hole": "countersunk_one", "chipbreaker": "none", "countersink_angle": _CS_70_90},
+    "H": {"hole": "countersunk_one", "chipbreaker": "one", "countersink_angle": _CS_70_90},
+    "C": {"hole": "countersunk_both", "chipbreaker": "none", "countersink_angle": _CS_70_90},
+    "J": {"hole": "countersunk_both", "chipbreaker": "both", "countersink_angle": _CS_70_90},
 }
 
 # ---------------------------------------------------------------------------
-# Position 8 : rayon de bec -- table exacte, mm = code / 10
+# Position 5 : taille -- serie normalisee des cercles inscrits (pouces)
+# ---------------------------------------------------------------------------
+STANDARD_IC_MM: tuple[float, ...] = tuple(
+    round(inch * _INCH_MM, 4)
+    for inch in (5 / 32, 3 / 16, 7 / 32, 1 / 4, 5 / 16, 3 / 8, 1 / 2, 5 / 8, 3 / 4, 1.0, 5 / 4)
+)
+
+# ---------------------------------------------------------------------------
+# Position 6 : epaisseur -- table normalisee (valeurs en pouces converties)
+# ---------------------------------------------------------------------------
+THICKNESS_CODES: dict[str, float] = {
+    code: round(inch * _INCH_MM, 4)
+    for code, inch in (
+        ("01", 1 / 16), ("T1", 5 / 64), ("02", 3 / 32), ("T2", 7 / 64),
+        ("03", 1 / 8), ("T3", 5 / 32), ("04", 3 / 16), ("05", 7 / 32),
+        ("06", 1 / 4), ("07", 5 / 16), ("09", 3 / 8),
+    )
+}
+
+
+# ---------------------------------------------------------------------------
+# Position 7 : rayon de bec -- mm = code / 10 ; "00" = angle vif,
+# "M0" = plaquette ronde metrique (pas de rayon de bec).
 # ---------------------------------------------------------------------------
 def corner_radius_from_code(code: str) -> float:
-    if code == "00":
+    if code in ("00", "M0"):
         return 0.0
     return int(code) / 10.0
 
 
 # ---------------------------------------------------------------------------
-# Position 9 (optionnelle) : condition d'arete de coupe
+# Position 8 (optionnelle) : etat d'arete de coupe
 # ---------------------------------------------------------------------------
 EDGE_CONDITIONS = {
     "F": "vive (sharp)",
     "E": "arrondie / honee (honed)",
     "T": "chanfreinee (chamfered)",
     "S": "chanfreinee + honee",
+    "K": "double chanfrein (modelise en chanfrein simple)",
+    "P": "double chanfrein + honee (modelise en chanfrein simple + honage)",
 }
 
 # ---------------------------------------------------------------------------
-# Position 10 (optionnelle) : sens de coupe
+# Position 9 (optionnelle) : sens de coupe -- metadonnee seulement
 # ---------------------------------------------------------------------------
 CUTTING_DIRECTIONS = {"R": "droite", "L": "gauche", "N": "neutre"}
 
@@ -123,16 +176,93 @@ DESIGNATION_RE = re.compile(
     r"(?P<tolerance>[A-Z])"
     r"(?P<fixing>[A-Z])"
     r"(?P<size>\d{2})"
-    r"(?P<thickness>\d{2})"
-    r"(?P<corner>\d{2})"
-    r"(?P<edge_cond>[A-Z])?"
-    r"(?P<direction>[A-Z])?$"
+    r"(?P<thickness>\d{2}|T\d)"
+    r"(?P<corner>\d{2}|M0)"
+    r"(?P<edge_cond>[" + "".join(EDGE_CONDITIONS) + r"])?"
+    r"(?P<direction>[" + "".join(CUTTING_DIRECTIONS) + r"])?$"
 )
+
+
+# ---------------------------------------------------------------------------
+# Decodage des cotes numeriques
+# ---------------------------------------------------------------------------
+def _unit_inscribed_diameter(shape: dict) -> float:
+    return inscribed_diameter(shape["family"], size_mm=1.0, angle_deg=shape.get("angle"),
+                              n=shape.get("n"), ratio=shape.get("ratio"))
+
+
+def size_for_ic(shape_code: str, ic_mm: float) -> float:
+    """Cote `size_mm` (au sens d'InsertParams) d'une plaquette de forme
+    `shape_code` et de cercle inscrit `ic_mm` : l'IC lui-meme pour les
+    formes rondes/regulieres, la longueur d'arete pour les autres."""
+    shape = SHAPES[shape_code]
+    if shape["family"] in ("round", "regular"):
+        return ic_mm
+    return ic_mm / _unit_inscribed_diameter(shape)
+
+
+def iso_length_for_size(shape_code: str, size_mm: float) -> float:
+    """Longueur "l" designee par le code de taille ISO, pour une cote
+    `size_mm` au sens d'InsertParams (diametre pour une ronde, cote du
+    polygone regulier, longueur d'arete sinon)."""
+    shape = SHAPES[shape_code]
+    if shape["family"] == "regular":
+        return size_mm * math.tan(math.pi / shape["n"])
+    return size_mm
+
+
+def size_code_for_length(length_mm: float) -> str:
+    """Code de taille ISO : partie entiere de la longueur arrondie au dixieme
+    (ex. 16.498 -> 16.5 -> "16" ; 10.998 -> 11.0 -> "11")."""
+    return f"{int(round(length_mm, 1)):02d}"
+
+
+def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[float, str | None]:
+    """Decode le code de taille. Retourne (size_mm, avertissement ou None)."""
+    shape = SHAPES[shape_code]
+    nominal = float(int(size_code))
+    if shape["family"] == "round" and corner_code == "M0":
+        return nominal, None  # ronde metrique : diametre = code
+    if not shape.get("iso_size", True):
+        return nominal, (
+            f"taille {shape_code}..{size_code} : pas de correspondance normalisee pour la forme "
+            f"{shape['name']} ; cote metrique directe ({nominal:g} mm) retenue, a verifier au "
+            "catalogue (--size)."
+        )
+    for ic in STANDARD_IC_MM:
+        size = size_for_ic(shape_code, ic)
+        if size_code_for_length(iso_length_for_size(shape_code, size)) == size_code:
+            return size, None
+    # Repli : le code est pris comme la longueur l en mm.
+    if shape["family"] == "regular":
+        size = nominal / math.tan(math.pi / shape["n"])
+    else:
+        size = nominal
+    return size, (
+        f"code de taille {size_code!r} : aucun cercle inscrit standard ne correspond pour la "
+        f"forme {shape['name']} ; longueur d'arete {nominal:g} mm retenue (cote metrique "
+        "directe), a verifier au catalogue (--size)."
+    )
+
+
+def resolve_thickness(code: str) -> tuple[float, str | None]:
+    """Decode le code d'epaisseur. Retourne (epaisseur_mm, avertissement ou None)."""
+    if code in THICKNESS_CODES:
+        return THICKNESS_CODES[code], None
+    if code.startswith("T"):
+        raise ValueError(
+            f"Code d'epaisseur inconnu: {code!r} (codes connus : {', '.join(THICKNESS_CODES)})."
+        )
+    value = float(int(code))
+    return value, (
+        f"code d'epaisseur {code!r} hors table normalisee ; {value:g} mm retenu (cote metrique "
+        "directe), a verifier au catalogue (--thickness)."
+    )
 
 
 @dataclass
 class Designation:
-    """Designation ISO 1832 decodee (plaquette de tournage)."""
+    """Designation ISO 1832 decodee."""
 
     raw: str
     shape_code: str
@@ -144,59 +274,93 @@ class Designation:
     corner_code: str
     edge_condition_code: str | None = None
     direction_code: str | None = None
+    manufacturer_code: str | None = None
 
     # -- valeurs derivees -------------------------------------------------
     shape_family: str = field(init=False)
     clearance_angle_deg: float = field(init=False)
     hole_style: str = field(init=False)
     chipbreaker_style: str = field(init=False)
+    countersink_angle_deg: float | None = field(init=False)
     corner_radius_mm: float = field(init=False)
     thickness_mm: float = field(init=False)
-    size_mm: float = field(init=False)  # IC pour round/regular, edge length sinon
+    size_mm: float = field(init=False)  # IC pour round/regular, longueur d'arete sinon
+    inscribed_diameter_mm: float = field(init=False)
+    # Approximations faites au decodage (cotes non normalisees...).
+    notes: list[str] = field(init=False, default_factory=list)
 
     def __post_init__(self) -> None:
+        for code, table, what in (
+            (self.shape_code, SHAPES, "forme"),
+            (self.clearance_code, CLEARANCE_ANGLES, "angle de depouille"),
+            (self.tolerance_code, TOLERANCE_CLASSES, "classe de tolerance"),
+            (self.fixing_code, FIXING_TYPES, "type (trou/brise-copeaux)"),
+        ):
+            if code not in table:
+                if table is FIXING_TYPES and code == "X":
+                    raise ValueError(
+                        "Type 'X' (conception speciale, hors table ISO) non pris en charge : "
+                        "utilisez les parametres explicites (--shape, --hole-style, --chipbreaker...)."
+                    )
+                raise ValueError(f"Code de {what} inconnu: {code!r}")
+        if self.edge_condition_code is not None and self.edge_condition_code not in EDGE_CONDITIONS:
+            raise ValueError(f"Code d'etat d'arete inconnu: {self.edge_condition_code!r}")
+        if self.direction_code is not None and self.direction_code not in CUTTING_DIRECTIONS:
+            raise ValueError(f"Code de sens de coupe inconnu: {self.direction_code!r}")
+
         shape = SHAPES[self.shape_code]
         self.shape_family = shape["family"]
         self.clearance_angle_deg = CLEARANCE_ANGLES[self.clearance_code]
         fixing = FIXING_TYPES[self.fixing_code]
         self.hole_style = fixing["hole"]
         self.chipbreaker_style = fixing["chipbreaker"]
+        self.countersink_angle_deg = fixing.get("countersink_angle")
         self.corner_radius_mm = corner_radius_from_code(self.corner_code)
-        # Convention metrique directe -- voir docstring du module.
-        self.thickness_mm = float(int(self.thickness_code))
-        self.size_mm = float(int(self.size_code))
+
+        self.notes = []
+        self.thickness_mm, note = resolve_thickness(self.thickness_code)
+        if note:
+            self.notes.append(note)
+        self.size_mm, note = resolve_size(self.shape_code, self.size_code, self.corner_code)
+        if note:
+            self.notes.append(note)
+        self.inscribed_diameter_mm = inscribed_diameter(
+            self.shape_family, size_mm=self.size_mm, angle_deg=shape.get("angle"),
+            n=shape.get("n"), ratio=shape.get("ratio"),
+        )
 
     @property
     def shape_name(self) -> str:
         return SHAPES[self.shape_code]["name"]
 
 
+_FORMAT_HELP = (
+    "Format attendu : 4 lettres, taille (2 chiffres), epaisseur (2 chiffres ou T+chiffre), "
+    "rayon (2 chiffres ou M0), puis eventuellement l'etat d'arete "
+    f"({'/'.join(EDGE_CONDITIONS)}) et le sens de coupe ({'/'.join(CUTTING_DIRECTIONS)}). "
+    "Un code fabricant se place apres un tiret. Ex. CNMG120408, CCMT09T304, "
+    "RCMT1204M0, CNMG120408-PM."
+)
+
+
 def parse_designation(text: str) -> Designation:
-    """Parse une designation ISO 1832 de plaquette de tournage.
+    """Parse une designation ISO 1832 de plaquette.
 
     Exemple: "CNMG120408" -> losange 80deg, depouille 0deg, tolerance M,
-    trou + brise-copeaux 1 face, taille 12mm, epaisseur 4mm, rayon 0.8mm.
-    """
-    text = text.strip().upper()
-    m = DESIGNATION_RE.match(text)
-    if not m:
-        raise ValueError(
-            f"Designation ISO 1832 invalide: {text!r}. "
-            "Format attendu: 4 lettres + 6 chiffres (+2 lettres optionnelles), "
-            "ex. CNMG120408."
-        )
-    d = m.groupdict()
-    if d["shape"] not in SHAPES:
-        raise ValueError(f"Code de forme inconnu: {d['shape']!r}")
-    if d["clearance"] not in CLEARANCE_ANGLES:
-        raise ValueError(f"Code d'angle de depouille inconnu: {d['clearance']!r}")
-    if d["tolerance"] not in TOLERANCE_CLASSES:
-        raise ValueError(f"Code de classe de tolerance inconnu: {d['tolerance']!r}")
-    if d["fixing"] not in FIXING_TYPES:
-        raise ValueError(f"Code de type (trou/brise-copeaux) inconnu: {d['fixing']!r}")
+    trou cylindrique + brise-copeaux sur les 2 faces, IC 12.7 mm (arete
+    12.90 mm), epaisseur 4.76 mm, rayon 0.8 mm.
 
+    Les espaces sont ignores ; ce qui suit le premier tiret est conserve
+    comme code fabricant (`manufacturer_code`).
+    """
+    compact = re.sub(r"\s+", "", text).upper()
+    base, _, manufacturer = compact.partition("-")
+    m = DESIGNATION_RE.match(base)
+    if not m:
+        raise ValueError(f"Designation ISO 1832 invalide: {text.strip()!r}. {_FORMAT_HELP}")
+    d = m.groupdict()
     return Designation(
-        raw=text,
+        raw=compact,
         shape_code=d["shape"],
         clearance_code=d["clearance"],
         tolerance_code=d["tolerance"],
@@ -204,6 +368,7 @@ def parse_designation(text: str) -> Designation:
         size_code=d["size"],
         thickness_code=d["thickness"],
         corner_code=d["corner"],
-        edge_condition_code=d.get("edge_cond"),
-        direction_code=d.get("direction"),
+        edge_condition_code=d["edge_cond"],
+        direction_code=d["direction"],
+        manufacturer_code=manufacturer or None,
     )

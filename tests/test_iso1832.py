@@ -1,6 +1,11 @@
 import pytest
 
-from cadinsert.iso1832 import parse_designation
+from cadinsert.iso1832 import (
+    FIXING_TYPES,
+    iso_length_for_size,
+    parse_designation,
+    size_code_for_length,
+)
 
 
 def test_parse_cnmg120408():
@@ -9,24 +14,109 @@ def test_parse_cnmg120408():
     assert d.shape_family == "rhombus"
     assert d.clearance_angle_deg == 0.0
     assert d.hole_style == "plain"
-    assert d.chipbreaker_style == "both"
-    assert d.size_mm == 12.0
-    assert d.thickness_mm == 4.0
+    assert d.chipbreaker_style == "both"  # G = trou + brise-copeaux 2 faces
+    assert d.inscribed_diameter_mm == pytest.approx(12.7)
+    assert d.size_mm == pytest.approx(12.896, abs=1e-3)  # longueur d'arete
+    assert d.thickness_mm == pytest.approx(4.7625)
     assert d.corner_radius_mm == 0.8
+    assert d.notes == []
 
 
-def test_parse_with_optional_suffix():
+# Valeurs catalogue : (designation, cercle inscrit, longueur d'arete l)
+@pytest.mark.parametrize("designation, ic, length", [
+    ("SNMG120408", 12.7, 12.7),
+    ("TNMG160408", 9.525, 16.5),
+    ("TNMG220408", 12.7, 22.0),
+    ("TCMT110204", 6.35, 11.0),
+    ("TCMT090204", 5.556, 9.6),
+    ("DNMG150608", 12.7, 15.5),
+    ("DCMT11T304", 9.525, 11.6),
+    ("VBMT160408", 9.525, 16.6),
+    ("VCMT110304", 6.35, 11.1),
+    ("CCMT060204", 6.35, 6.4),
+    ("CCMT09T304", 9.525, 9.7),
+    ("WNMG080408", 12.7, 8.7),
+    ("WNMG060408", 9.525, 6.5),
+    ("FNMG160408", 12.7, 16.6),
+])
+def test_size_code_decodes_to_catalogue_dimensions(designation, ic, length):
+    d = parse_designation(designation)
+    assert d.inscribed_diameter_mm == pytest.approx(ic, abs=1e-3)
+    assert iso_length_for_size(d.shape_code, d.size_mm) == pytest.approx(length, abs=0.05)
+    assert d.notes == []
+
+
+@pytest.mark.parametrize("designation, thickness", [
+    ("CCMT060204", 2.381),
+    ("VCMT110304", 3.175),
+    ("CCMT09T304", 3.969),
+    ("CNMG120408", 4.763),
+    ("DNMG150608", 6.350),
+])
+def test_thickness_table(designation, thickness):
+    assert parse_designation(designation).thickness_mm == pytest.approx(thickness, abs=1e-3)
+
+
+def test_round_metric_vs_inch():
+    metric = parse_designation("RCMT1204M0")
+    assert metric.size_mm == 12.0
+    assert metric.corner_radius_mm == 0.0
+    inch = parse_designation("RNMG120400")
+    assert inch.size_mm == pytest.approx(12.7)
+
+
+def test_size_code_rounding():
+    assert size_code_for_length(21.997) == "22"  # T, IC 12.7
+    assert size_code_for_length(10.998) == "11"  # T, IC 6.35
+    assert size_code_for_length(9.623) == "09"   # T, IC 5.56
+    assert size_code_for_length(16.498) == "16"  # T, IC 9.525
+
+
+def test_fixing_t_has_chipbreaker_and_w_does_not():
+    assert FIXING_TYPES["T"] == {"hole": "countersunk_one", "chipbreaker": "one", "countersink_angle": 60.0}
+    assert FIXING_TYPES["W"]["chipbreaker"] == "none"
+    assert parse_designation("SCMT120404").chipbreaker_style == "one"
+    assert parse_designation("SCMW120404").chipbreaker_style == "none"
+
+
+@pytest.mark.parametrize("code, angle", [("W", 60), ("T", 60), ("Q", 60), ("U", 60),
+                                         ("B", 90), ("H", 90), ("C", 90), ("J", 90)])
+def test_countersink_angle_by_fixing_code(code, angle):
+    assert parse_designation(f"SNM{code}120408").countersink_angle_deg == angle
+
+
+def test_optional_suffixes():
     d = parse_designation("TNMA160408T")
     assert d.edge_condition_code == "T"
     assert d.direction_code is None
+    d = parse_designation("CNMG120408R")  # sens de coupe seul : pas confondu avec l'etat d'arete
+    assert d.edge_condition_code is None
+    assert d.direction_code == "R"
+    d = parse_designation("CNMG120408EN")
+    assert (d.edge_condition_code, d.direction_code) == ("E", "N")
 
 
-def test_parse_lowercase_accepted():
-    d = parse_designation("cnmg120408")
+def test_manufacturer_code_and_spaces():
+    d = parse_designation("cnmg 120408-pm")
     assert d.shape_code == "C"
+    assert d.manufacturer_code == "PM"
+    assert d.raw == "CNMG120408-PM"
 
 
-@pytest.mark.parametrize("bad", ["", "CNM120408", "CNMG12040", "ZNMG120408"])
+def test_tolerance_n_and_shape_f_supported():
+    parse_designation("SNNN120408")
+    assert parse_designation("FNMG160408").shape_family == "rhombus"
+
+
+def test_non_standard_codes_are_flagged():
+    assert parse_designation("PNMN120408").notes          # taille hors serie IC
+    assert parse_designation("CNMG120808").notes          # epaisseur hors table
+    assert parse_designation("KNMA160405").notes          # parallelogramme : cote directe
+    assert parse_designation("PNMN090408").notes == []
+
+
+@pytest.mark.parametrize("bad", ["", "CNM120408", "CNMG12040", "ZNMG120408", "CNMG120408XX",
+                                 "CNMG12T908", "CNMX120408", "CNMG120408MA"])
 def test_parse_invalid_raises(bad):
     with pytest.raises(ValueError):
         parse_designation(bad)

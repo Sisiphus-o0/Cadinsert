@@ -1,6 +1,16 @@
 import math
 
-from cadinsert.polygons import equilateral_triangle, regular_polygon, rhombus
+import pytest
+
+from cadinsert.polygons import (
+    TRIGON_PRIMARY_VERTICES,
+    equilateral_triangle,
+    inscribed_diameter,
+    max_corner_radius,
+    regular_polygon,
+    rhombus,
+    trigon,
+)
 
 
 def test_regular_polygon_vertex_count_and_inscribed_circle():
@@ -29,3 +39,38 @@ def test_rhombus_angle():
     n2 = math.hypot(*v2)
     angle = math.degrees(math.acos(dot / (n1 * n2)))
     assert math.isclose(angle, 80.0, rel_tol=1e-3)
+
+
+def test_trigon_segments_angles_and_inscribed_circle():
+    pts = trigon(8.7, 80.0)  # WNMG 08 : l = 8.7 mm, IC 12.7 mm
+    assert len(pts) == 6
+    for i in range(6):
+        assert math.dist(pts[i], pts[(i + 1) % 6]) == pytest.approx(8.7)
+    for i in range(6):
+        prev, v, nxt = pts[i - 1], pts[i], pts[(i + 1) % 6]
+        a1 = math.atan2(prev[1] - v[1], prev[0] - v[0])
+        a2 = math.atan2(nxt[1] - v[1], nxt[0] - v[0])
+        angle = math.degrees(abs(a1 - a2)) % 360
+        angle = min(angle, 360 - angle)
+        assert angle == pytest.approx(80.0 if i in TRIGON_PRIMARY_VERTICES else 160.0, abs=1e-6)
+    assert inscribed_diameter("trigon", size_mm=8.7, angle_deg=80.0) == pytest.approx(12.7, abs=0.05)
+
+
+@pytest.mark.parametrize("family, kwargs, expected", [
+    ("round", {"size_mm": 12.0}, 12.0),
+    ("regular", {"size_mm": 12.7, "n": 4}, 12.7),
+    ("triangle", {"size_mm": 16.5}, 16.5 / math.sqrt(3)),
+    ("rhombus", {"size_mm": 12.9, "angle_deg": 80.0}, 12.9 * math.sin(math.radians(80))),
+    ("rectangle", {"size_mm": 10.0, "ratio": 2.0}, 10.0),
+])
+def test_inscribed_diameter(family, kwargs, expected):
+    assert inscribed_diameter(family, **kwargs) == pytest.approx(expected)
+
+
+def test_max_corner_radius():
+    # Carre : tangence = r de chaque cote -> r max = cote / 2.
+    assert max_corner_radius("regular", size_mm=10.0, n=4) == pytest.approx(5.0)
+    # Trigone : seules les 3 pointes sont arrondies -> r max = l * tan(40deg).
+    assert max_corner_radius("trigon", size_mm=8.7, angle_deg=80.0) == pytest.approx(
+        8.7 * math.tan(math.radians(40.0)))
+    assert max_corner_radius("round", size_mm=12.0) == math.inf

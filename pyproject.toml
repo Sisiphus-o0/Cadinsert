@@ -1,24 +1,35 @@
 [project]
 name = "cadinsert"
-version = "0.1.0"
+version = "0.2.0"
 description = "Generateur de fichiers STEP pour plaquettes d'usinage (tournage/fraisage) selon la norme ISO 1832"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
     { name = "Antoine Luethi", email = "antoine.luethi@gmail.com" },
 ]
 dependencies = [
-    "build123d>=0.10",
+    # build123d est encore en 0.x et change d'API entre versions mineures :
+    # version testee uniquement.
+    "build123d>=0.13,<0.14",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
 ]
 
 [project.scripts]
 cadinsert = "cadinsert.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+# license = "MIT" (SPDX) et license-files exigent setuptools >= 77.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["cadinsert*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
