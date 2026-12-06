@@ -3,7 +3,8 @@
 Positions de la designation (norme ISO 1832) :
 
   1 forme, 2 angle de depouille, 3 classe de tolerance, 4 type de fixation /
-  brise-copeaux, 5 taille, 6 epaisseur, 7 rayon de bec -- obligatoires ;
+  brise-copeaux, 5 taille, 6 epaisseur, 7 bec (rayon, ou facette de planage
+  pour le fraisage : SEKN1203AF, APKT1604PD) -- obligatoires ;
   8 etat d'arete, 9 sens de coupe -- optionnels. Un code fabricant libre
   (geometrie de brise-copeaux, ex. "-PM") peut suivre apres un tiret : il
   est conserve en metadonnee, sans effet geometrique.
@@ -43,8 +44,8 @@ _INCH_MM = 25.4
 # Position 1 : forme de la plaquette
 # ---------------------------------------------------------------------------
 # family: "round" | "regular" (polygone regulier a n cotes) | "rhombus"
-#         (losange defini par son angle aigu) | "rectangle" | "triangle"
-#         | "trigon" (hexagone a symetrie 3, voir polygons.trigon)
+#         (losange defini par son angle aigu) | "parallelogram" | "rectangle"
+#         | "triangle" | "trigon" (hexagone a symetrie 3, voir polygons.trigon)
 # iso_size: False quand le code de taille ne peut pas etre rattache a la
 #         serie normalisee de cercles inscrits (cote metrique directe).
 SHAPES: dict[str, dict] = {
@@ -60,15 +61,16 @@ SHAPES: dict[str, dict] = {
     "F": {"name": "Losange 50deg", "family": "rhombus", "angle": 50.0},
     "M": {"name": "Losange 86deg", "family": "rhombus", "angle": 86.0},
     "V": {"name": "Losange 35deg", "family": "rhombus", "angle": 35.0},
-    # Parallelogrammes : la designation ne fixe qu'une longueur d'arete, pas
-    # le second cote. Ils sont modelises en losange (cotes egaux) de meme
-    # angle -- approximation documentee au README.
-    "K": {"name": "Parallelogramme 55deg (modelise en losange)", "family": "rhombus",
-          "angle": 55.0, "iso_size": False},
-    "A": {"name": "Parallelogramme 85deg (modelise en losange)", "family": "rhombus",
-          "angle": 85.0, "iso_size": False},
-    "B": {"name": "Parallelogramme 82deg (modelise en losange)", "family": "rhombus",
-          "angle": 82.0, "iso_size": False},
+    # Parallelogrammes : la designation ne fixe que la longueur du grand cote
+    # (arete de coupe). Par defaut la largeur vaut PARALLELOGRAM_WIDTH_RATIO x
+    # longueur (KNUX1604, APKT1604 : ~9.5 mm pour 16 mm) ; ratio = grand cote /
+    # petit cote, ajustable avec --ratio.
+    "K": {"name": "Parallelogramme 55deg", "family": "parallelogram", "angle": 55.0,
+          "ratio": math.sin(math.radians(55.0)) / 0.6, "iso_size": False},
+    "A": {"name": "Parallelogramme 85deg", "family": "parallelogram", "angle": 85.0,
+          "ratio": math.sin(math.radians(85.0)) / 0.6, "iso_size": False},
+    "B": {"name": "Parallelogramme 82deg", "family": "parallelogram", "angle": 82.0,
+          "ratio": math.sin(math.radians(82.0)) / 0.6, "iso_size": False},
     "L": {"name": "Rectangulaire", "family": "rectangle", "ratio": 2.0, "iso_size": False},
     "W": {"name": "Trigone 80deg", "family": "trigon", "angle": 80.0},
 }
@@ -143,11 +145,19 @@ THICKNESS_CODES: dict[str, float] = {
 
 
 # ---------------------------------------------------------------------------
-# Position 7 : rayon de bec -- mm = code / 10 ; "00" = angle vif,
-# "M0" = plaquette ronde metrique (pas de rayon de bec).
+# Position 7 : bec.
+# - deux chiffres : rayon de bec, mm = code / 10 ; "00" = angle vif ;
+# - "M0" : plaquette ronde metrique (pas de rayon de bec) ;
+# - deux lettres (plaquettes de fraisage) : facette de planage au bec,
+#   angle d'attaque kappa_r puis angle de depouille de la facette.
 # ---------------------------------------------------------------------------
+WIPER_LEAD_ANGLES = {"A": 45.0, "D": 60.0, "E": 75.0, "F": 85.0, "P": 90.0}
+WIPER_CLEARANCE_ANGLES = {"A": 3.0, "B": 5.0, "C": 7.0, "D": 15.0, "E": 20.0, "F": 25.0,
+                          "G": 30.0, "N": 0.0, "P": 11.0}
+
+
 def corner_radius_from_code(code: str) -> float:
-    if code in ("00", "M0"):
+    if code in ("00", "M0") or code.isalpha():
         return 0.0
     return int(code) / 10.0
 
@@ -177,7 +187,11 @@ DESIGNATION_RE = re.compile(
     r"(?P<fixing>[A-Z])"
     r"(?P<size>\d{2})"
     r"(?P<thickness>\d{2}|T\d)"
-    r"(?P<corner>\d{2}|M0)"
+    r"(?P<corner>\d{2}|M0|[ADEFPZ][ABCDEFGNPZ])"
+    # Facette de planage apres un rayon (ADMT10T308PDER). Optionnelle et
+    # "paresseuse" : en cas d'ambiguite (CNMG120408EN), lecture tournage
+    # (etat d'arete E + sens N).
+    r"(?P<wiper>[ADEFPZ][ABCDEFGNPZ])??"
     r"(?P<edge_cond>[" + "".join(EDGE_CONDITIONS) + r"])?"
     r"(?P<direction>[" + "".join(CUTTING_DIRECTIONS) + r"])?$"
 )
@@ -224,15 +238,20 @@ def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[flo
     if shape["family"] == "round" and corner_code == "M0":
         return nominal, None  # ronde metrique : diametre = code
     if not shape.get("iso_size", True):
+        extra = (" ; largeur par defaut 0.6 x longueur (--ratio = grand cote / petit cote)"
+                 if shape["family"] == "parallelogram" else "")
         return nominal, (
             f"taille {shape_code}..{size_code} : pas de correspondance normalisee pour la forme "
-            f"{shape['name']} ; cote metrique directe ({nominal:g} mm) retenue, a verifier au "
-            "catalogue (--size)."
+            f"{shape['name']} ; longueur d'arete {nominal:g} mm retenue (cote metrique directe)"
+            f"{extra}, a verifier au catalogue (--size)."
         )
-    for ic in STANDARD_IC_MM:
-        size = size_for_ic(shape_code, ic)
-        if size_code_for_length(iso_length_for_size(shape_code, size)) == size_code:
-            return size, None
+    # Deux passes : partie entiere stricte d'abord (S 04 -> IC 4.76 et non
+    # 3.97), puis apres arrondi au dixieme (T 11 -> IC 6.35, l = 10.998).
+    for code_of in (lambda length: f"{int(length + 1e-9):02d}", size_code_for_length):
+        for ic in STANDARD_IC_MM:
+            size = size_for_ic(shape_code, ic)
+            if code_of(iso_length_for_size(shape_code, size)) == size_code:
+                return size, None
     # Repli : le code est pris comme la longueur l en mm.
     if shape["family"] == "regular":
         size = nominal / math.tan(math.pi / shape["n"])
@@ -275,6 +294,7 @@ class Designation:
     edge_condition_code: str | None = None
     direction_code: str | None = None
     manufacturer_code: str | None = None
+    wiper_code: str | None = None  # facette apres un rayon (ADMT10T308PD...)
 
     # -- valeurs derivees -------------------------------------------------
     shape_family: str = field(init=False)
@@ -283,6 +303,8 @@ class Designation:
     chipbreaker_style: str = field(init=False)
     countersink_angle_deg: float | None = field(init=False)
     corner_radius_mm: float = field(init=False)
+    wiper_angle_deg: float | None = field(init=False)       # kappa_r (fraisage), sinon None
+    wiper_clearance_deg: float | None = field(init=False)   # metadonnee
     thickness_mm: float = field(init=False)
     size_mm: float = field(init=False)  # IC pour round/regular, longueur d'arete sinon
     inscribed_diameter_mm: float = field(init=False)
@@ -316,6 +338,19 @@ class Designation:
         self.chipbreaker_style = fixing["chipbreaker"]
         self.countersink_angle_deg = fixing.get("countersink_angle")
         self.corner_radius_mm = corner_radius_from_code(self.corner_code)
+        self.wiper_angle_deg = self.wiper_clearance_deg = None
+        wiper = self.corner_code if self.corner_code.isalpha() else self.wiper_code
+        if self.corner_code.isalpha() and self.wiper_code:
+            raise ValueError(f"Deux codes de facette de planage: {self.corner_code + self.wiper_code!r}")
+        if wiper:
+            lead, relief = wiper
+            if lead not in WIPER_LEAD_ANGLES:
+                raise ValueError(
+                    f"Angle d'attaque special ({wiper!r}, lettre Z) non pris en charge : "
+                    "utilisez --wiper-angle."
+                )
+            self.wiper_angle_deg = WIPER_LEAD_ANGLES[lead]
+            self.wiper_clearance_deg = WIPER_CLEARANCE_ANGLES.get(relief)
 
         self.notes = []
         self.thickness_mm, note = resolve_thickness(self.thickness_code)
@@ -336,10 +371,11 @@ class Designation:
 
 _FORMAT_HELP = (
     "Format attendu : 4 lettres, taille (2 chiffres), epaisseur (2 chiffres ou T+chiffre), "
-    "rayon (2 chiffres ou M0), puis eventuellement l'etat d'arete "
+    "bec (rayon sur 2 chiffres, M0, ou 2 lettres de facette de fraisage), puis eventuellement "
+    "l'etat d'arete "
     f"({'/'.join(EDGE_CONDITIONS)}) et le sens de coupe ({'/'.join(CUTTING_DIRECTIONS)}). "
     "Un code fabricant se place apres un tiret. Ex. CNMG120408, CCMT09T304, "
-    "RCMT1204M0, CNMG120408-PM."
+    "RCMT1204M0, SEKN1203AFTN, CNMG120408-PM."
 )
 
 
@@ -371,4 +407,5 @@ def parse_designation(text: str) -> Designation:
         edge_condition_code=d["edge_cond"],
         direction_code=d["direction"],
         manufacturer_code=manufacturer or None,
+        wiper_code=d["wiper"],
     )

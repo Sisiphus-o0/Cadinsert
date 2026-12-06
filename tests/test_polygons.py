@@ -74,3 +74,39 @@ def test_max_corner_radius():
     assert max_corner_radius("trigon", size_mm=8.7, angle_deg=80.0) == pytest.approx(
         8.7 * math.tan(math.radians(40.0)))
     assert max_corner_radius("round", size_mm=12.0) == math.inf
+
+
+def test_parallelogram_sides_and_angle():
+    from cadinsert.polygons import parallelogram
+    pts = parallelogram(16.0, 85.0, 1.6)
+    assert math.dist(pts[0], pts[1]) == pytest.approx(16.0)
+    assert math.dist(pts[1], pts[2]) == pytest.approx(10.0)
+    assert inscribed_diameter("parallelogram", size_mm=16.0, angle_deg=85.0, ratio=1.6) == pytest.approx(
+        10.0 * math.sin(math.radians(85)))
+
+
+def test_wiper_facets_square_45():
+    from cadinsert.polygons import insert_outline
+    pts, facet_ends = insert_outline("regular", size_mm=12.7, n=4, wiper_angle_deg=45.0,
+                                     wiper_length_mm=1.5)
+    assert len(pts) == 8 and len(facet_ends) == 8
+    for i in range(0, 8, 2):
+        assert math.dist(pts[i], pts[i + 1]) == pytest.approx(1.5)
+
+
+def test_wiper_facet_lead_angle():
+    from cadinsert.polygons import insert_outline
+    # Carre, kappa_r 75deg, sens R : la facette fait 75deg avec l'arete qui arrive au bec.
+    pts, _ = insert_outline("regular", size_mm=12.7, n=4, wiper_angle_deg=75.0, wiper_length_mm=1.5,
+                            hand="R")
+    a, b, prev = pts[0], pts[1], pts[-1]
+    main = (a[0] - prev[0], a[1] - prev[1])
+    facet = (b[0] - a[0], b[1] - a[1])
+    cos = (main[0] * facet[0] + main[1] * facet[1]) / (math.hypot(*main) * math.hypot(*facet))
+    assert math.degrees(math.acos(cos)) == pytest.approx(75.0)
+
+
+def test_wiper_facet_too_long_raises():
+    from cadinsert.polygons import insert_outline
+    with pytest.raises(ValueError, match="trop longue"):
+        insert_outline("regular", size_mm=12.7, n=4, wiper_angle_deg=45.0, wiper_length_mm=12.0)

@@ -7,6 +7,7 @@ import pytest
 from build123d import Axis, GeomType
 
 from cadinsert.iso1832 import FIXING_TYPES, SHAPES, parse_designation
+from cadinsert.milling import milling_params_from_designation
 from cadinsert.params import params_from_designation
 from cadinsert.solid import build_turning_insert, export_insert_step
 
@@ -32,7 +33,8 @@ def planar_faces_at(part, top: bool):
 def _matrix():
     clearances = cycle("NCPG")
     for shape in SHAPES:
-        size = {"W": "08", "H": "09", "P": "09", "O": "06", "T": "16", "V": "16", "D": "15"}.get(shape, "12")
+        size = {"W": "08", "H": "09", "P": "09", "O": "06", "T": "16", "V": "16", "D": "15",
+                "A": "16", "B": "16", "K": "16"}.get(shape, "12")
         corner = "M0" if shape == "R" else "04"
         for fixing in FIXING_TYPES:
             yield f"{shape}{next(clearances)}M{fixing}{size}04{corner}"
@@ -45,7 +47,14 @@ def test_every_shape_and_fixing_builds_a_clean_solid(designation):
     # construction.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        p = P(designation).resolved()
+        try:
+            p = P(designation).resolved()
+        except ValueError:
+            # Refus explicite admis seulement pour une geometrie extreme (face
+            # d'appui reduite de plus de moitie par la depouille).
+            raw = P(designation)
+            assert raw.bottom_inscribed_diameter_mm < 0.5 * raw.inscribed_diameter_mm
+            return
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # aucun avertissement de construction
         part = build_turning_insert(p)
@@ -123,17 +132,19 @@ def test_export_step(tmp_path):
                                          "WNMG080408", "RCMT1204M0", "DNMG150608", "VBMT160408"])
 def test_edge_preparation_with_hole_and_chipbreaker(designation, edge):
     p = P(designation + edge).resolved()
-    if 0 < p.corner_radius_mm < p.clearance_inset_mm:
-        # Limite connue : flancs approches par OCCT, preparation d'arete ignoree
-        # avec un avertissement explicite, solide toujours valide.
-        with pytest.warns(UserWarning, match="inferieur au retrait de depouille"):
-            part = build_turning_insert(p)
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")  # ni repli de cote, ni solide suspect
-            part = build_turning_insert(p)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        part = build_turning_insert(p)
+    messages = [str(w.message) for w in caught]
+    # Seul avertissement admis : l'arrondi approche par un micro-chanfrein quand
+    # les flancs sont approches par OCCT (rayon de bec < retrait de depouille).
+    assert all("micro-chanfrein" in m for m in messages), messages
+    if messages:
+        assert p.corner_radius_mm < p.clearance_inset_mm
     assert part.is_valid
     assert len(part.solids()) == 1
+    # La preparation d'arete a bien enleve de la matiere.
+    assert part.volume < build(replace(p, edge_chamfer_mm=0.0, edge_honing_mm=0.0)).volume
 
 
 def test_honing_on_positive_insert_with_hole_and_chipbreaker():
@@ -147,3 +158,47 @@ def test_honing_on_positive_insert_with_hole_and_chipbreaker():
     part = build(p)
     assert part.is_valid
     assert len(part.solids()) == 1
+
+
+@pytest.mark.parametrize("designation", ["SEKN1203AFTN", "SEHT1204AFFN", "SEKN1203EFTL", "APKT1604PDR",
+                                         "APKT1604PDL", "APMT1604PDER", "CNMG120408PDR", "TPKN1603PDR"])
+def test_milling_inserts_with_wiper_facets(designation):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        p = milling_params_from_designation(parse_designation(designation)).resolved()
+    part = build(p)
+    assert part.is_valid
+    assert len(part.solids()) == 1
+    assert len(planar_faces_at(part, top=True)) == 1 + (p.chipbreaker_style != "none")
+
+
+def test_parallelogram_hands_are_mirror_images():
+    def bb(des):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            p = milling_params_from_designation(parse_designation(des)).resolved()
+        return build(p)
+    r, l_ = bb("APKT1604PDR"), bb("APKT1604PDL")
+    assert r.volume == pytest.approx(l_.volume, rel=1e-6)
+    rb, lb = r.bounding_box(), l_.bounding_box()
+    assert (rb.min.X, rb.max.X) == pytest.approx((-lb.max.X, -lb.min.X), abs=1e-6)
+
+
+@pytest.mark.parametrize("designation, corner_angle", [
+    ("CNMG120408", 80), ("TNMG160408", 60), ("SNMG120408", 90), ("VBMT160408", 35), ("WNMG080408", 80),
+])
+def test_origin_corner_puts_theoretical_tip_at_origin(designation, corner_angle):
+    p = replace(P(designation), origin="corner")
+    bb = build(p).bounding_box()
+    # Le rayon de bec recule la matiere de r * (1/sin(angle/2) - 1) derriere la pointe theorique.
+    setback = p.corner_radius_mm * (1 / math.sin(math.radians(corner_angle / 2)) - 1)
+    assert bb.max.X == pytest.approx(-setback, abs=1e-3)
+    assert bb.min.Y == pytest.approx(-bb.max.Y, abs=1e-3)  # bissectrice sur l'axe X
+    assert bb.max.Z == pytest.approx(0.0, abs=1e-6)        # face de coupe en z=0
+
+
+def test_rotation_about_z():
+    p = replace(P("CNMG120408"), origin="corner", rotation_deg=90.0)
+    bb = build(p).bounding_box()
+    assert bb.max.Y == pytest.approx(-0.445, abs=1e-3)
+    assert bb.min.X == pytest.approx(-bb.max.X, abs=1e-3)

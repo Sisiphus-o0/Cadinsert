@@ -120,3 +120,40 @@ def test_non_standard_codes_are_flagged():
 def test_parse_invalid_raises(bad):
     with pytest.raises(ValueError):
         parse_designation(bad)
+
+
+@pytest.mark.parametrize("designation, lead, radius, edge, direction", [
+    ("SEKN1203AFTN", 45.0, 0.0, "T", "N"),
+    ("SEHT1204AFFN", 45.0, 0.0, "F", "N"),
+    ("APKT1604PDR", 90.0, 0.0, None, "R"),
+    ("ADMT10T308PDER", 90.0, 0.8, "E", "R"),   # rayon + facette
+    ("SEKN1203EFTN", 75.0, 0.0, "T", "N"),
+])
+def test_milling_corner_codes(designation, lead, radius, edge, direction):
+    d = parse_designation(designation)
+    assert d.wiper_angle_deg == lead
+    assert d.corner_radius_mm == radius
+    assert (d.edge_condition_code, d.direction_code) == (edge, direction)
+
+
+def test_turning_reading_wins_when_ambiguous():
+    d = parse_designation("CNMG120408EN")  # E + N, pas une facette "EN"
+    assert d.wiper_angle_deg is None
+    assert (d.edge_condition_code, d.direction_code) == ("E", "N")
+
+
+def test_special_lead_angle_rejected():
+    with pytest.raises(ValueError, match="special"):
+        parse_designation("SEKN1203ZFTN")
+
+
+def test_parallelogram_shapes():
+    d = parse_designation("APKT1604PDR")
+    assert d.shape_family == "parallelogram"
+    assert d.size_mm == 16.0
+    assert d.inscribed_diameter_mm == pytest.approx(9.6)  # largeur par defaut 0.6 x longueur
+
+
+def test_small_square_size_codes():
+    assert parse_designation("SNMG040408").inscribed_diameter_mm == pytest.approx(4.7625)
+    assert parse_designation("SNMG030408").inscribed_diameter_mm == pytest.approx(3.96875, abs=1e-3)

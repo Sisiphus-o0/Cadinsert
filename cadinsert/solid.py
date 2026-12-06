@@ -29,17 +29,18 @@ Conventions geometriques retenues (documentees au README) :
 from __future__ import annotations
 
 import math
-import os
 import warnings
 from typing import Callable
 
 from build123d import (
     Axis,
+    Box,
     BuildLine,
     BuildSketch,
     Circle,
     Cone,
     Cylinder,
+    Face,
     GeomType,
     Line,
     Location,
@@ -48,7 +49,6 @@ from build123d import (
     Polyline,
     TangentArc,
     chamfer,
-    export_step,
     extrude,
     fillet,
     make_face,
@@ -57,7 +57,7 @@ from build123d import (
 )
 
 from .params import InsertParams
-from .polygons import corner_vertex_indices, profile_for_shape
+from .polygons import reference_corner
 
 
 def _is_clean(part: Part) -> bool:
@@ -94,13 +94,7 @@ def _try_edge_break(edges, value: float, op: Callable[[object, float], Part], la
 
 
 def _base_sketch(params: InsertParams):
-    profile = profile_for_shape(
-        params.shape_family,
-        size_mm=params.size_mm,
-        angle_deg=params.angle_deg,
-        n=params.n,
-        ratio=params.ratio,
-    )
+    profile, filleted = params.outline()
     with BuildSketch() as sk:
         if profile is None:
             Circle(params.size_mm / 2.0)
@@ -108,10 +102,10 @@ def _base_sketch(params: InsertParams):
             with BuildLine():
                 Polyline(*profile, close=True)
             make_face()
-            if params.corner_radius_mm > 0:
-                # Rayon de bec sur les pointes de coupe seulement (pas sur les
-                # coudes a 160deg du trigone).
-                corners = [profile[i] for i in corner_vertex_indices(params.shape_family, len(profile))]
+            if params.corner_radius_mm > 0 and filleted:
+                # Rayon de bec sur les pointes de coupe (pas sur les coudes a
+                # 160deg du trigone) ou aux extremites des facettes de planage.
+                corners = [profile[i] for i in filleted]
                 vertices = [
                     v for v in sk.vertices()
                     if any(math.dist((v.X, v.Y), c) < 1e-6 for c in corners)
@@ -209,63 +203,121 @@ def _rake_face(part: Part, p: InsertParams, *, top: bool):
     return max(faces, key=lambda f: f.bounding_box().diagonal)
 
 
+def _bevel_cutter(face, *, z_face: float, z_ref: float, inset: float, angle_deg: float,
+                  side: int, extent: float = 0.3) -> Part:
+    """Volume a retirer pour tailler une facette le long du contour exterieur
+    de `face` : la facette passe, a la hauteur `z_ref`, a `inset` a l'interieur
+    du contour, et descend vers l'exterieur avec la pente `angle_deg` (par
+    rapport a l'horizontale). `side` = +1 pour la face du haut, -1 pour celle
+    du bas. Construit par operations booleennes : contrairement au chanfrein
+    et au conge OCCT, tient sur des flancs approches (B-splines)."""
+    outer = Face(face.outer_wire())
+    inner = offset(outer, amount=-inset).moved(Location((0, 0, z_ref - z_face)))
+    depth = (inset + extent) * math.tan(math.radians(angle_deg))
+    frustum = extrude(inner, amount=depth, dir=(0, 0, -side), taper=-(90.0 - angle_deg))
+    prism = extrude(inner, amount=5.0, dir=(0, 0, side))
+    bb = outer.bounding_box()
+    size = 2.0 * max(bb.size.X, bb.size.Y) + 10.0
+    slab = Box(size, size, depth + 5.0).moved(
+        Location((bb.center().X, bb.center().Y, z_ref + side * (5.0 - depth) / 2.0)))
+    return slab - (frustum + prism)
+
+
+def _bevel(part: Part, face, p: InsertParams, *, top: bool, z_ref: float, inset: float,
+           angle_deg: float) -> Part | None:
+    side = 1 if top else -1
+    try:
+        result = part - _bevel_cutter(face, z_face=side * p.thickness_mm / 2.0, z_ref=z_ref,
+                                      inset=inset, angle_deg=angle_deg, side=side)
+    except Exception:
+        return None
+    return result if _is_clean(result) else None
+
+
 def _edge_break_failure_reason(p: InsertParams) -> str:
     if 0 < p.corner_radius_mm < p.clearance_inset_mm:
         return (f"rayon de bec ({p.corner_radius_mm} mm) inferieur au retrait de depouille "
                 f"({p.clearance_inset_mm:.2f} mm = epaisseur x tan(depouille)) : les flancs sont "
-                "approches par OCCT et ne se pretent pas a un arrondi/chanfrein")
+                "approches par OCCT et ne se pretent pas a un conge")
     return "echec de l'operation OCCT"
 
 
 def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
     """Arrondi / chanfrein des aretes de coupe (contour exterieur de la face de
     coupe, et de la face du bas pour une plaquette reversible). Applique en
-    dernier : un arrondi OCCT suivi d'un percage donne des solides invalides."""
+    dernier : un arrondi OCCT suivi d'un percage donne des solides invalides.
+
+    Le chanfrein et le conge OCCT sont tentes d'abord ; s'ils echouent (flancs
+    approches quand le rayon de bec est inferieur au retrait de depouille), le
+    chanfrein est taille par operation booleenne (geometrie identique) et
+    l'arrondi est approche par un micro-chanfrein reliant ses points de
+    tangence (avec avertissement)."""
+    gamma = math.radians(p.edge_chamfer_angle_deg)
+    b, rho = p.edge_chamfer_mm, p.edge_honing_mm
     sides = [True, False] if p.double_sided else [True]
     for top in sides:
+        side = 1 if top else -1
+        z_face = side * p.thickness_mm / 2.0
         face = _rake_face(part, p, top=top)
         edges = face.outer_wire().edges()
-        if p.edge_chamfer_mm > 0:
+        if b > 0:
             broken = _try_edge_break(
-                edges, p.edge_chamfer_mm,
+                edges, b,
                 lambda edges, v, face=face: chamfer(edges, length=v, angle=p.edge_chamfer_angle_deg,
                                                     reference=face),
                 "Chanfrein d'arete",
             )
             if broken is None:
+                broken = _bevel(part, face, p, top=top, z_ref=z_face, inset=b,
+                                angle_deg=p.edge_chamfer_angle_deg)
+            if broken is None:
                 warnings.warn(
-                    f"Chanfrein d'arete ({p.edge_chamfer_mm} mm) impossible "
+                    f"Chanfrein d'arete ({b} mm) impossible "
                     f"({_edge_break_failure_reason(p)}) -- ignore, la plaquette garde une arete vive.",
                     stacklevel=3,
                 )
                 continue
             part = broken
-            if p.edge_honing_mm > 0:
+            if rho > 0:
                 honed = _try_edge_break(
-                    _chamfer_cutting_edges(part, p, top=top), p.edge_honing_mm,
+                    _chamfer_cutting_edges(part, p, top=top), rho,
                     lambda edges, v: fillet(edges, radius=v), "Arrondi d'arete",
                 )
                 if honed is None:
-                    warnings.warn(
-                        f"Arrondi d'arete ({p.edge_honing_mm} mm) apres chanfrein impossible "
-                        f"({_edge_break_failure_reason(p)}) -- ignore, l'arete reste chanfreinee "
-                        "sans arrondi.",
-                        stacklevel=3,
+                    # Micro-chanfrein entre la facette de chanfrein et le flanc.
+                    honed = _bevel(
+                        part, face, p, top=top,
+                        z_ref=z_face - side * (b * math.tan(gamma) - rho * math.sin(gamma)),
+                        inset=rho * math.cos(gamma),
+                        angle_deg=math.degrees(math.atan((1 + math.sin(gamma)) / math.cos(gamma))),
                     )
-                else:
+                    _warn_honing_approximated(p, honed)
+                if honed is not None:
                     part = honed
-        elif p.edge_honing_mm > 0:
-            honed = _try_edge_break(edges, p.edge_honing_mm,
-                                    lambda edges, v: fillet(edges, radius=v), "Arrondi d'arete")
+        elif rho > 0:
+            honed = _try_edge_break(edges, rho, lambda edges, v: fillet(edges, radius=v),
+                                    "Arrondi d'arete")
             if honed is None:
-                warnings.warn(
-                    f"Arrondi d'arete (honing, {p.edge_honing_mm} mm) impossible "
-                    f"({_edge_break_failure_reason(p)}) -- ignore, la plaquette garde une arete vive.",
-                    stacklevel=3,
-                )
-            else:
+                honed = _bevel(part, face, p, top=top, z_ref=z_face, inset=rho, angle_deg=45.0)
+                _warn_honing_approximated(p, honed)
+            if honed is not None:
                 part = honed
     return part
+
+
+def _warn_honing_approximated(p: InsertParams, honed: Part | None) -> None:
+    if honed is None:
+        warnings.warn(
+            f"Arrondi d'arete ({p.edge_honing_mm} mm) impossible ({_edge_break_failure_reason(p)}) "
+            "-- ignore.",
+            stacklevel=4,
+        )
+    else:
+        warnings.warn(
+            f"Arrondi d'arete ({p.edge_honing_mm} mm) approche par un micro-chanfrein "
+            f"({_edge_break_failure_reason(p)}).",
+            stacklevel=4,
+        )
 
 
 def _check_result(part: Part, label: str) -> None:
@@ -315,18 +367,28 @@ def build_turning_insert(params: InsertParams) -> Part:
     part = _apply_edge_preparation(part, p)
 
     _check_result(part, p.label)
+    part = _place(part, p)
     part.label = p.label
     return part
 
 
+def _place(part: Part, p: InsertParams) -> Part:
+    """Positionne le solide selon `p.origin` et `p.rotation_deg`."""
+    angle = p.rotation_deg
+    if p.origin == "corner":
+        (vx, vy), bisector = reference_corner(p.shape_family, size_mm=p.size_mm,
+                                              angle_deg=p.angle_deg, n=p.n, ratio=p.ratio,
+                                              hand=p.hand)
+        part = part.translate((-vx, -vy, -p.thickness_mm / 2.0))
+        angle -= math.degrees(bisector)
+    if angle:
+        part = part.rotate(Axis.Z, angle)
+    return part
+
+
 def export_insert_step(part: Part, path: str) -> None:
-    """Exporte en STEP. Leve OSError si le fichier ne peut pas etre ecrit."""
-    folder = os.path.dirname(os.path.abspath(path))
-    if not os.path.isdir(folder):
-        raise OSError(f"Dossier de sortie inexistant: {folder}")
-    try:
-        ok = export_step(part, path)
-    except RuntimeError as e:
-        raise OSError(f"Echec de l'ecriture du fichier STEP {path!r}: {e}") from e
-    if ok is False:
-        raise OSError(f"Echec de l'ecriture du fichier STEP {path!r}.")
+    """Exporte le solide ; format deduit de l'extension (.step, .stl, .gltf,
+    .glb, .brep). Leve OSError si le fichier ne peut pas etre ecrit."""
+    from .export import export_part
+
+    export_part(part, path)

@@ -34,7 +34,7 @@ def test_kind_milling_applies_without_designation(capsys):
     turning = capsys.readouterr().out
     main(["generate", *EXPLICIT, "--kind", "milling", "--info"])
     milling = capsys.readouterr().out
-    assert "diam. 5.08 mm" in turning
+    assert "diam. 5.16 mm catalogue" in turning
     assert "diam. 5.71 mm" in milling
 
 
@@ -56,3 +56,42 @@ def test_shapes(capsys):
     out = capsys.readouterr().out
     assert "T3=3.969" in out
     assert "Losange 50deg" in out
+
+
+def test_batch(tmp_path, capsys):
+    listing = tmp_path / "liste.txt"
+    listing.write_text(
+        "# commentaire\n"
+        "CNMG120408\n"
+        "\n"
+        "CCMT09T304 --origin corner   # options par ligne\n"
+        "DCMT11T304 -o dcmt.stl\n"
+        "CNMG120408XX\n"
+        "CNMA120408 --thickness 0\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    code = main(["batch", str(listing), "-d", str(out), "--preview", "svg",
+                 "--palette", str(out / "palette.step")])
+    captured = capsys.readouterr()
+    assert code == 1  # deux lignes en erreur
+    assert "Erreur ligne 6 (CNMG120408XX)" in captured.err
+    assert "Erreur ligne 7 (CNMA120408)" in captured.err
+    assert "3 plaquette(s) generee(s), 2 erreur(s)." in captured.out
+    for name in ("CNMG120408.step", "CNMG120408.svg", "CCMT09T304_org-corner.step", "dcmt.stl",
+                 "dcmt.svg", "palette.step"):
+        assert (out / name).stat().st_size > 0, name
+
+
+def test_batch_from_stdin(tmp_path, monkeypatch, capsys):
+    import io
+    monkeypatch.setattr("sys.stdin", io.StringIO("TNMG160408\n"))
+    assert main(["batch", "-", "-d", str(tmp_path), "--format", "stl"]) == 0
+    assert (tmp_path / "TNMG160408.stl").exists()
+
+
+def test_batch_empty_list(tmp_path, capsys):
+    listing = tmp_path / "vide.txt"
+    listing.write_text("# rien\n", encoding="utf-8")
+    assert main(["batch", str(listing)]) == 1
+    assert "Aucune designation" in capsys.readouterr().err

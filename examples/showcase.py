@@ -1,7 +1,8 @@
 """Genere une "palette" : un unique .step regroupant plusieurs plaquettes
 representatives, cote a cote, pour visualiser d'un coup l'etendue de ce que
 `cadinsert` sait produire (formes, depouilles, trous, brise-copeaux,
-profils de fraisure, fraisage, parametres explicites).
+profils de fraisure, fraisage avec facettes de planage, parametres
+explicites). Le format suit l'extension (.step, .stl, .glb...).
 
 Usage:
     python examples/showcase.py [sortie.step]
@@ -12,8 +13,7 @@ from __future__ import annotations
 import sys
 from dataclasses import replace
 
-from build123d import Compound, Location, export_step
-
+from cadinsert.export import export_part, make_palette
 from cadinsert.iso1832 import parse_designation
 from cadinsert.params import InsertParams, params_from_designation
 from cadinsert.milling import milling_params_from_designation, build_milling_insert
@@ -49,7 +49,9 @@ def build_parts() -> list[tuple[str, object]]:
         turning("HNMN090608", "HNMN090608 (hexagone, sans trou/BC)"),
         turning("CNMH120408", "CNMH120408 (trou fraise 90deg + BC, degagement auto)"),
         turning("TCMT16T308T", "TCMT16T308T (arete chanfreinee, code T)"),
-        milling("SEHT120408", "SEHT120408 --kind milling"),
+        milling("SEKN1203AFTN", "SEKN1203AFTN (fraisage, facettes de planage 45deg)"),
+        milling("APKT1604PDR", "APKT1604PDR (fraisage, parallelogramme 85deg)",
+                corner_radius_mm=0.8),
     ]
     # Exemple "parametres explicites", sans designation ISO du tout.
     explicit = InsertParams(
@@ -73,22 +75,10 @@ def build_parts() -> list[tuple[str, object]]:
 
 def main(out_path: str = "showcase_palette.step") -> None:
     parts = build_parts()
-    cols = 4
-    # Pas de grille deduit de la plus grande plaquette (le losange 35deg depasse
-    # 25 mm de long), pour qu'aucune ne chevauche sa voisine.
-    spacing = max(max(p.bounding_box().size.X, p.bounding_box().size.Y) for _, p in parts) + 4.0
-    children = []
-    for i, (label, part) in enumerate(parts):
-        row, col = divmod(i, cols)
-        x, y = col * spacing, -row * spacing
-        moved = part.moved(Location((x, y, 0)))
-        moved.label = label
-        children.append(moved)
-        print(f"[{i}] {label} -> pos ({x:.1f}, {y:.1f})")
-
-    palette = Compound(children=children)
-    export_step(palette, out_path)
-    print(f"\n-> {out_path} ({len(children)} plaquettes)")
+    for i, (label, _) in enumerate(parts):
+        print(f"[{i}] {label}")
+    export_part(make_palette(parts), out_path)
+    print(f"\n-> {out_path} ({len(parts)} plaquettes)")
 
 
 if __name__ == "__main__":

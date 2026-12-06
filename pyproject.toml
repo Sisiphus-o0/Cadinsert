@@ -1,6 +1,6 @@
 [project]
 name = "cadinsert"
-version = "0.2.0"
+version = "0.3.0"
 description = "Generateur de fichiers STEP pour plaquettes d'usinage (tournage/fraisage) selon la norme ISO 1832"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,8 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Apercu PNG (--preview x.png) ; l'apercu SVG n'en a pas besoin.
+preview = [
+    "matplotlib>=3.7",
+]
 dev = [
     "pytest>=7",
+    "matplotlib>=3.7",
 ]
 
 [project.scripts]

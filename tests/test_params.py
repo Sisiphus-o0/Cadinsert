@@ -16,7 +16,8 @@ def P(designation: str) -> InsertParams:
 
 
 def _designation(shape: str, fixing: str, clearance: str = "C") -> str:
-    size = {"W": "08", "H": "09", "P": "09", "O": "06", "T": "16", "V": "16", "D": "15"}.get(shape, "12")
+    size = {"W": "08", "H": "09", "P": "09", "O": "06", "T": "16", "V": "16", "D": "15",
+            "A": "16", "B": "16", "K": "16"}.get(shape, "12")
     corner = "M0" if shape == "R" else "04"
     return f"{shape}{clearance}M{fixing}{size}04{corner}"
 
@@ -116,3 +117,19 @@ def test_double_sided():
     assert P("CNMG120408").double_sided
     assert not P("CNMM120408").double_sided      # brise-copeaux une face
     assert not P("CCMT09T304").double_sided      # positive
+
+
+@pytest.mark.parametrize("designation, hole", [
+    ("CNMG120408", 5.16), ("TNMG160408", 3.81), ("CNMG160608", 6.35), ("SNMG190612", 7.93),
+    ("SNMG250724", 9.12), ("CCMT09T304", 4.4), ("CCMT060204", 2.8), ("CCMT120408", 5.5),
+    ("VBMT160408", 4.4), ("DCMT11T304", 4.4),
+])
+def test_catalogue_hole_diameters(designation, hole):
+    assert P(designation).resolved().hole_diameter_mm == hole
+
+
+def test_hole_ratio_used_outside_catalogue_table():
+    assert P("RCMT1204M0").resolved().hole_diameter_mm == pytest.approx(0.40 * 12.0)  # ronde metrique
+    assert P("CNMB120408").resolved().hole_diameter_mm == pytest.approx(0.40 * 12.7, abs=0.01)  # 90deg
+    milling = replace(P("CNMG120408"), kind="milling").resolved()
+    assert milling.hole_diameter_mm == pytest.approx(0.45 * 12.7, abs=0.01)
