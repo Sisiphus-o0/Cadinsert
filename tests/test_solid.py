@@ -1,15 +1,18 @@
+import importlib.util
 import math
 import warnings
 from dataclasses import replace
 from itertools import cycle
+from pathlib import Path
 
 import pytest
-from build123d import Axis, GeomType
+from build123d import Axis, Box, GeomType, Location, fillet
 
 from cadinsert.iso1832 import FIXING_TYPES, SHAPES, parse_designation
 from cadinsert.milling import milling_params_from_designation
 from cadinsert.params import params_from_designation
-from cadinsert.solid import build_turning_insert, export_insert_step
+from cadinsert.polygons import profile_for_shape
+from cadinsert.solid import _try_edge_break, build_turning_insert, export_insert_step
 
 
 def P(designation: str):
@@ -127,6 +130,24 @@ def test_export_step(tmp_path):
         export_insert_step(part, str(tmp_path / "absent" / "x.step"))
 
 
+def nominal_extent(p):
+    """Encombrement (X, Y, Z) du contour nominal : aucun solide ne doit le depasser."""
+    prof = profile_for_shape(p.shape_family, size_mm=p.size_mm, angle_deg=p.angle_deg, n=p.n, ratio=p.ratio)
+    if prof is None:
+        return p.size_mm, p.size_mm, p.thickness_mm
+    xs, ys = [x for x, _ in prof], [y for _, y in prof]
+    return max(xs) - min(xs), max(ys) - min(ys), p.thickness_mm
+
+
+def assert_sane(part, p, tol=1e-2):
+    assert part.is_valid
+    assert len(part.solids()) == 1
+    bb = part.bounding_box()
+    ex, ey, ez = nominal_extent(p)
+    assert bb.size.X <= ex + tol and bb.size.Y <= ey + tol and bb.size.Z <= ez + tol, \
+        f"{p.label}: {bb.size.X:.2f} x {bb.size.Y:.2f} x {bb.size.Z:.2f} > {ex:.2f} x {ey:.2f} x {ez:.2f}"
+
+
 @pytest.mark.parametrize("edge", ["E", "T", "S"])
 @pytest.mark.parametrize("designation", ["CCMT09T304", "TCMT16T308", "SCMT120408", "CNMG120408",
                                          "WNMG080408", "RCMT1204M0", "DNMG150608", "VBMT160408"])
@@ -141,23 +162,88 @@ def test_edge_preparation_with_hole_and_chipbreaker(designation, edge):
     assert all("micro-chanfrein" in m for m in messages), messages
     if messages:
         assert p.corner_radius_mm < p.clearance_inset_mm
-    assert part.is_valid
-    assert len(part.solids()) == 1
+    assert_sane(part, p)
     # La preparation d'arete a bien enleve de la matiere.
     assert part.volume < build(replace(p, edge_chamfer_mm=0.0, edge_honing_mm=0.0)).volume
 
 
+# Designations positives (rayon de bec <= retrait de depouille) pour
+# lesquelles OCCT rendait un arrondi "valide" mais aberrant : face de
+# plusieurs metres, ou volume sans rapport avec la piece.
+CORRUPTED_BY_HONING = ["VCMT160404", "TPMR110304", "SPMR090304", "SPMR120304", "TCMT110202",
+                       "SCMT09T304", "TPMR160304", "DCMT150404"]
+
+
+@pytest.mark.parametrize("designation", CORRUPTED_BY_HONING)
+def test_honing_never_corrupts_positive_insert(designation):
+    # Flancs approches : pas de conge OCCT, l'arrondi est approche par un
+    # micro-chanfrein booleen, controle (boite englobante, volume enleve).
+    p = P(designation + "E").resolved()
+    assert p.edge_honing_mm > 0
+    with pytest.warns(UserWarning, match="micro-chanfrein"):
+        part = build_turning_insert(p)
+    assert_sane(part, p)
+    removed = build(P(designation)).volume - part.volume
+    assert 0 < removed < 0.1
+
+
+@pytest.mark.parametrize("designation", ["SCMT120408", "CCMT09T308", "VBMT160408", "SPMR120308"])
+def test_honing_removes_a_plausible_volume(designation):
+    p = P(designation + "E").resolved()
+    assert p.edge_honing_mm > 0  # rayon > retrait : l'arrondi est construit
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        part = build_turning_insert(p)
+    assert_sane(part, p)
+    removed = build(replace(p, edge_honing_mm=0.0)).volume - part.volume
+    assert 0 < removed < 0.1
+
+
+def test_edge_break_rejects_aberrant_occt_result():
+    # OCCT peut "reussir" en rendant un solide valide qui deborde de la piece :
+    # le resultat doit etre rejete, pas exporte.
+    box = Box(10, 10, 4)
+    edges = box.edges().filter_by(Axis.Z, reverse=True).group_by(Axis.Z)[-1]
+    bloated = lambda _edges, _v: box + Box(10, 10, 4).moved(Location((0, 0, 100)))
+    assert _try_edge_break(box, edges, 0.1, bloated, "test", lambda v: v * v) is None
+    eaten = lambda _edges, _v: box - Box(10, 10, 2).moved(Location((0, 0, 1)))
+    assert _try_edge_break(box, edges, 0.1, eaten, "test", lambda v: v * v) is None
+    honed = _try_edge_break(box, edges, 0.1, lambda e, v: fillet(e, radius=v), "test", lambda v: v * v)
+    assert honed is not None and honed.volume < box.volume
+
+
+def test_edge_break_never_tries_a_larger_value():
+    box = Box(10, 10, 4)
+    edges = box.edges().filter_by(Axis.Z, reverse=True).group_by(Axis.Z)[-1]
+    tried = []
+
+    def failing(_edges, v):
+        tried.append(v)
+        raise ValueError("echec simule")
+
+    assert _try_edge_break(box, edges, 0.2, failing, "test", lambda v: v * v) is None
+    assert tried and max(tried) == pytest.approx(0.2)
+
+
 def test_honing_on_positive_insert_with_hole_and_chipbreaker():
     # Cas du showcase : l'arrondi applique avant le percage donnait un solide
-    # invalide en 2 morceaux.
+    # invalide en 2 morceaux ; a 11deg de depouille (rayon 0.8 < retrait 0.93),
+    # il donnait ensuite un solide "valide" de 16 m de haut.
     from cadinsert.params import InsertParams
-    p = InsertParams(label="custom", shape_family="regular", n=4, angle_deg=None, ratio=None,
-                     size_mm=19.05, thickness_mm=4.76, corner_radius_mm=0.8, clearance_angle_deg=11.0,
-                     hole_style="plain", hole_diameter_mm=6.35, chipbreaker_style="both",
-                     edge_honing_mm=0.03)
-    part = build(p)
-    assert part.is_valid
-    assert len(part.solids()) == 1
+    base = InsertParams(label="custom", shape_family="regular", n=4, angle_deg=None, ratio=None,
+                        size_mm=19.05, thickness_mm=4.76, corner_radius_mm=0.8, clearance_angle_deg=5.0,
+                        hole_style="plain", hole_diameter_mm=6.35, chipbreaker_style="both",
+                        edge_honing_mm=0.03)
+    part = build(base)
+    assert_sane(part, base)
+    assert build(replace(base, edge_honing_mm=0.0)).volume - part.volume < 0.1
+    # Depouille 11deg : rayon 0.8 < retrait 0.93 mm, arrondi approche par un
+    # micro-chanfrein (OCCT rendait ici un solide de 16 m).
+    steep = replace(base, clearance_angle_deg=11.0).resolved()
+    with pytest.warns(UserWarning, match="micro-chanfrein"):
+        part = build_turning_insert(steep)
+    assert_sane(part, steep)
+
 
 
 @pytest.mark.parametrize("designation", ["SEKN1203AFTN", "SEHT1204AFFN", "SEKN1203EFTL", "APKT1604PDR",
@@ -202,3 +288,16 @@ def test_rotation_about_z():
     bb = build(p).bounding_box()
     assert bb.max.Y == pytest.approx(-0.445, abs=1e-3)
     assert bb.min.X == pytest.approx(-bb.max.X, abs=1e-3)
+
+
+def test_showcase_parts_have_sane_dimensions():
+    path = Path(__file__).resolve().parent.parent / "examples" / "showcase.py"
+    spec = importlib.util.spec_from_file_location("showcase", path)
+    showcase = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(showcase)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parts = showcase.build_parts()
+    for label, part in parts:
+        bb = part.bounding_box()
+        assert max(bb.size.X, bb.size.Y) < 30 and bb.size.Z < 7, f"{label}: {bb.size}"

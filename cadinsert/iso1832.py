@@ -17,10 +17,13 @@ cercle inscrit (IC) pris dans une serie en pouces (6.35, 9.525, 12.7 ...) :
 le code est decode en retrouvant l'IC de cette serie qui donne la longueur
 codee. Exemples : C 12 -> IC 12.7 (l = 12.90) ; T 16 -> IC 9.525
 (l = 16.50) ; W 08 -> IC 12.7 (l = 8.69). Les plaquettes rondes metriques
-(rayon "M0") ont un diametre egal au code. Si aucun IC standard ne
-correspond, et pour les formes sans cercle inscrit significatif
-(rectangle L, parallelogrammes A/B/K), le code est pris comme une cote
-metrique directe, avec un avertissement.
+(rayon "M0", ou "MO" avec la lettre O comme l'ecrivent certains catalogues)
+ont un diametre egal au code. Si aucun IC standard ne correspond, et pour
+les formes sans cercle inscrit significatif (rectangle L, parallelogrammes
+A/B/K), le code est pris comme une cote metrique directe, avec un
+avertissement. Si plusieurs IC de la serie donnent le meme code (petites
+tailles : C 04, W 03...), le plus petit est retenu, avec un avertissement
+qui donne la cote --size de chaque autre candidat.
 
 Epaisseur (position 6) : table normalisee (04 -> 4.76 mm, T3 -> 3.97 mm...).
 Un code numerique hors table est pris comme une cote metrique directe, avec
@@ -146,7 +149,8 @@ THICKNESS_CODES: dict[str, float] = {
 
 # ---------------------------------------------------------------------------
 # Position 7 : bec.
-# - deux chiffres : rayon de bec, mm = code / 10 ; "00" = angle vif ;
+# - deux chiffres : rayon de bec, mm = code / 10 ; "00" = angle vif (ou ronde
+#   en pouces) ;
 # - "M0" : plaquette ronde metrique (pas de rayon de bec) ;
 # - deux lettres (plaquettes de fraisage) : facette de planage au bec,
 #   angle d'attaque kappa_r puis angle de depouille de la facette.
@@ -187,7 +191,7 @@ DESIGNATION_RE = re.compile(
     r"(?P<fixing>[A-Z])"
     r"(?P<size>\d{2})"
     r"(?P<thickness>\d{2}|T\d)"
-    r"(?P<corner>\d{2}|M0|[ADEFPZ][ABCDEFGNPZ])"
+    r"(?P<corner>\d{2}|M[0O]|[ADEFPZ][ABCDEFGNPZ])"
     # Facette de planage apres un rayon (ADMT10T308PDER). Optionnelle et
     # "paresseuse" : en cas d'ambiguite (CNMG120408EN), lecture tournage
     # (etat d'arete E + sens N).
@@ -232,7 +236,10 @@ def size_code_for_length(length_mm: float) -> str:
 
 
 def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[float, str | None]:
-    """Decode le code de taille. Retourne (size_mm, avertissement ou None)."""
+    """Decode le code de taille. Retourne (size_mm, avertissement ou None).
+
+    Un code atteint par plusieurs IC de la serie est ambigu : le plus petit
+    IC est retenu et l'avertissement donne la cote `--size` des autres."""
     shape = SHAPES[shape_code]
     nominal = float(int(size_code))
     if shape["family"] == "round" and corner_code == "M0":
@@ -245,13 +252,27 @@ def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[flo
             f"{shape['name']} ; longueur d'arete {nominal:g} mm retenue (cote metrique directe)"
             f"{extra}, a verifier au catalogue (--size)."
         )
-    # Deux passes : partie entiere stricte d'abord (S 04 -> IC 4.76 et non
-    # 3.97), puis apres arrondi au dixieme (T 11 -> IC 6.35, l = 10.998).
+    # Deux passes : partie entiere stricte d'abord (S 04 -> IC 4.76 sans
+    # ambiguite), puis apres arrondi au dixieme (T 11 -> IC 6.35, l = 10.998).
+    # Si plusieurs IC donnent le meme code dans une passe (C 04, W 03...), le
+    # plus petit est retenu et l'avertissement donne la cote --size des autres.
     for code_of in (lambda length: f"{int(length + 1e-9):02d}", size_code_for_length):
-        for ic in STANDARD_IC_MM:
-            size = size_for_ic(shape_code, ic)
-            if code_of(iso_length_for_size(shape_code, size)) == size_code:
-                return size, None
+        candidates = [
+            ic for ic in STANDARD_IC_MM
+            if code_of(iso_length_for_size(shape_code, size_for_ic(shape_code, ic))) == size_code
+        ]
+        if not candidates:
+            continue
+        size = size_for_ic(shape_code, candidates[0])
+        if len(candidates) == 1:
+            return size, None
+        others = ", ".join(
+            f"IC {ic:.3f} mm (--size {size_for_ic(shape_code, ic):.3f})" for ic in candidates[1:]
+        )
+        return size, (
+            f"code de taille {size_code!r} ambigu pour la forme {shape['name']} : cercle inscrit "
+            f"{candidates[0]:.3f} mm retenu, mais aussi possible : {others} ; a verifier au catalogue."
+        )
     # Repli : le code est pris comme la longueur l en mm.
     if shape["family"] == "regular":
         size = nominal / math.tan(math.pi / shape["n"])
@@ -313,10 +334,10 @@ class Designation:
 
     def __post_init__(self) -> None:
         for code, table, what in (
-            (self.shape_code, SHAPES, "forme"),
-            (self.clearance_code, CLEARANCE_ANGLES, "angle de depouille"),
-            (self.tolerance_code, TOLERANCE_CLASSES, "classe de tolerance"),
-            (self.fixing_code, FIXING_TYPES, "type (trou/brise-copeaux)"),
+            (self.shape_code, SHAPES, "de forme"),
+            (self.clearance_code, CLEARANCE_ANGLES, "d'angle de depouille"),
+            (self.tolerance_code, TOLERANCE_CLASSES, "de classe de tolerance"),
+            (self.fixing_code, FIXING_TYPES, "de type (trou/brise-copeaux)"),
         ):
             if code not in table:
                 if table is FIXING_TYPES and code == "X":
@@ -324,13 +345,18 @@ class Designation:
                         "Type 'X' (conception speciale, hors table ISO) non pris en charge : "
                         "utilisez les parametres explicites (--shape, --hole-style, --chipbreaker...)."
                     )
-                raise ValueError(f"Code de {what} inconnu: {code!r}")
+                raise ValueError(f"Code {what} inconnu: {code!r}")
         if self.edge_condition_code is not None and self.edge_condition_code not in EDGE_CONDITIONS:
             raise ValueError(f"Code d'etat d'arete inconnu: {self.edge_condition_code!r}")
         if self.direction_code is not None and self.direction_code not in CUTTING_DIRECTIONS:
             raise ValueError(f"Code de sens de coupe inconnu: {self.direction_code!r}")
 
         shape = SHAPES[self.shape_code]
+        if self.corner_code == "M0" and shape["family"] != "round":
+            raise ValueError(
+                f"Rayon 'M0' reserve aux plaquettes rondes (forme {self.shape_code} : "
+                f"{shape['name']}) ; un angle vif se code '00'."
+            )
         self.shape_family = shape["family"]
         self.clearance_angle_deg = CLEARANCE_ANGLES[self.clearance_code]
         fixing = FIXING_TYPES[self.fixing_code]
@@ -353,6 +379,12 @@ class Designation:
             self.wiper_clearance_deg = WIPER_CLEARANCE_ANGLES.get(relief)
 
         self.notes = []
+        if self.shape_family == "round" and self.corner_radius_mm > 0:
+            self.notes.append(
+                f"rayon de bec {self.corner_code!r} sans objet pour une plaquette ronde (attendu '00' ou "
+                "'M0') : ignore."
+            )
+            self.corner_radius_mm = 0.0
         self.thickness_mm, note = resolve_thickness(self.thickness_code)
         if note:
             self.notes.append(note)
@@ -369,10 +401,12 @@ class Designation:
         return SHAPES[self.shape_code]["name"]
 
 
+_MANUFACTURER_RE = re.compile(r"^[A-Z0-9._+-]+$")
+
 _FORMAT_HELP = (
     "Format attendu : 4 lettres, taille (2 chiffres), epaisseur (2 chiffres ou T+chiffre), "
-    "bec (rayon sur 2 chiffres, M0, ou 2 lettres de facette de fraisage), puis eventuellement "
-    "l'etat d'arete "
+    "bec (rayon sur 2 chiffres, M0 pour une ronde metrique, ou 2 lettres de facette de "
+    "fraisage), puis eventuellement l'etat d'arete "
     f"({'/'.join(EDGE_CONDITIONS)}) et le sens de coupe ({'/'.join(CUTTING_DIRECTIONS)}). "
     "Un code fabricant se place apres un tiret. Ex. CNMG120408, CCMT09T304, "
     "RCMT1204M0, SEKN1203AFTN, CNMG120408-PM."
@@ -387,13 +421,19 @@ def parse_designation(text: str) -> Designation:
     12.90 mm), epaisseur 4.76 mm, rayon 0.8 mm.
 
     Les espaces sont ignores ; ce qui suit le premier tiret est conserve
-    comme code fabricant (`manufacturer_code`).
+    comme code fabricant (`manufacturer_code`). "MO" (lettre O) est lu
+    comme "M0".
     """
     compact = re.sub(r"\s+", "", text).upper()
     base, _, manufacturer = compact.partition("-")
     m = DESIGNATION_RE.match(base)
     if not m:
         raise ValueError(f"Designation ISO 1832 invalide: {text.strip()!r}. {_FORMAT_HELP}")
+    if manufacturer and not _MANUFACTURER_RE.match(manufacturer):
+        # Il finit dans le nom du fichier .step par defaut.
+        raise ValueError(
+            f"Code fabricant invalide: {manufacturer!r} (lettres, chiffres et . _ + - seulement)."
+        )
     d = m.groupdict()
     return Designation(
         raw=compact,
@@ -403,7 +443,7 @@ def parse_designation(text: str) -> Designation:
         fixing_code=d["fixing"],
         size_code=d["size"],
         thickness_code=d["thickness"],
-        corner_code=d["corner"],
+        corner_code="M0" if d["corner"] == "MO" else d["corner"],
         edge_condition_code=d["edge_cond"],
         direction_code=d["direction"],
         manufacturer_code=manufacturer or None,

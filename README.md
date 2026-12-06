@@ -25,8 +25,9 @@ pip install -e ".[dev]"        # outil + tests + aperçus PNG
 # Depuis une désignation ISO 1832
 cadinsert generate CNMG120408 -o CNMG120408.step
 
-# Épaisseur codée "T3" (3.97 mm), plaquette ronde métrique "M0",
-# code fabricant après un tiret (conservé, sans effet géométrique)
+# Épaisseur codée "T3" (3.97 mm), plaquette ronde métrique "M0" ("MO" avec
+# la lettre O est aussi accepté), code fabricant après un tiret (conservé,
+# sans effet géométrique)
 cadinsert generate CCMT09T304
 cadinsert generate RCMT1204M0
 cadinsert generate CNMG120408-PM
@@ -69,12 +70,15 @@ cadinsert batch bibliotheque.txt -d sortie --preview svg --palette sortie/palett
 cadinsert shapes
 ```
 
-En cas de paramètres incohérents (rayon de bec trop grand, trou qui ne
-tient pas dans la plaquette, épaisseur nulle...), la commande s'arrête avec
-un message `Erreur: ...` explicite et le code de sortie 1. Les approximations
-(cote hors table normalisée, cote par défaut réduite pour tenir) sont
+En cas de paramètres incohérents (rayon de bec trop grand, trou ou
+préparation d'arête qui ne tient pas dans la plaquette, épaisseur nulle...),
+ou d'option sans effet (`--shape` avec une désignation, `--n-sides` hors
+polygone régulier, `--angle` hors losange/trigone, `--ratio` hors
+rectangle), la commande s'arrête avec un message `Erreur: ...` explicite et
+le code de sortie 1. Les approximations (cote hors table normalisée, code de
+taille ambigu, cote par défaut réduite pour tenir, élément écarté) sont
 signalées par des lignes `Attention: ...`. `cadinsert --debug generate ...`
-affiche la trace complète d'un échec du noyau OCCT.
+affiche la trace complète de l'erreur.
 
 ## Désignation ISO 1832
 
@@ -88,7 +92,7 @@ Format : `[Forme][Dépouille][Tolérance][Trou/BC][Taille(2)][Épaisseur(2)][Bec
 | 4 | trou de fixation / brise-copeaux | G trou + BC 2 faces, T fraisure 1 face + BC 1 face... |
 | 5 | taille (longueur d'arête) | `12`, `16`, `09`... |
 | 6 | épaisseur | `04` = 4.76 mm, `T3` = 3.97 mm... |
-| 7 | bec | `08` rayon 0.8 mm, `00` angle vif, `M0` ronde métrique, `AF`/`PD` facette de planage (fraisage), `08PD` rayon + facette |
+| 7 | bec | `08` rayon 0.8 mm, `00` angle vif (ou ronde en pouces), `M0` ronde métrique, `AF`/`PD` facette de planage (fraisage), `08PD` rayon + facette |
 | 8 (opt.) | état d'arête | F, E, T, S, K, P |
 | 9 (opt.) | sens de coupe | R, L, N |
 | après `-` | code fabricant (métadonnée) | `-PM`, `-MF`... |
@@ -103,8 +107,10 @@ IC 12.7 mm, épaisseur 3.18 mm, facettes de planage à 45° (`A`) au lieu du
 rayon de bec, dépouille de facette 25° (`F`, métadonnée), arête
 chanfreinée (`T`), sens neutre (`N`).
 
-Les espaces et la casse sont ignorés (`cnmg 120408` est accepté). Voir
-`cadinsert shapes` pour la liste complète des codes.
+Les espaces et la casse sont ignorés (`cnmg 120408` est accepté). Le code
+fabricant ne peut contenir que des lettres, des chiffres et `. _ + -` (il
+entre dans le nom du fichier par défaut). Voir `cadinsert shapes` pour la
+liste complète des codes.
 
 ### Décodage des cotes
 
@@ -123,16 +129,24 @@ Les espaces et la casse sont ignorés (`cnmg 120408` est accepté). Voir
   | V 16 / V 11 | 9.525 / 6.35 | 16.61 / 11.07 |
   | W 08 / W 06 | 12.7 / 9.525 | 8.69 / 6.52 |
 
-  Plaquettes rondes : bec `M0` = série métrique (diamètre = code,
+  Plaquettes rondes : bec `M0` (ou `MO`) = série métrique (diamètre = code,
   `RCMT1204M0` → 12 mm), bec `00` = série en pouces (`RNMG120400` →
-  12.7 mm).
+  12.7 mm). Un autre code de rayon sur une ronde est ignoré, avec un
+  avertissement ; `M0` sur une autre forme est refusé.
+
+  Le code est d'abord comparé à la partie entière stricte de *l* (S 04 →
+  IC 4.76 sans ambiguïté), puis à *l* arrondie au dixième (T 11 → IC 6.35,
+  *l* = 10.998). Si deux cercles inscrits donnent malgré tout le même code
+  (C 04 : IC 3.97 ou 4.76 ; W 03 : IC 4.76 ou 5.56...), le plus petit est
+  retenu, avec un avertissement qui donne la cote `--size` de chaque autre
+  candidat : vérifiez au catalogue.
 - **Épaisseur (position 6)** : table normalisée — 01 = 1.59, T1 = 1.98,
   02 = 2.38, T2 = 2.78, 03 = 3.18, T3 = 3.97, 04 = 4.76, 05 = 5.56,
   06 = 6.35, 07 = 7.94, 09 = 9.525 mm.
-- **Bec (position 7)** : deux chiffres = rayon (code / 10 mm) ; deux lettres
-  = facette de planage : angle d'attaque κr (`A` 45°, `D` 60°, `E` 75°,
-  `F` 85°, `P` 90°) puis dépouille de la facette (`A` 3° ... `N` 0°,
-  `P` 11°).
+- **Bec (position 7)** : deux chiffres = rayon (code / 10 mm, sans objet
+  pour une ronde) ; deux lettres = facette de planage : angle d'attaque κr
+  (`A` 45°, `D` 60°, `E` 75°, `F` 85°, `P` 90°) puis dépouille de la
+  facette (`A` 3° ... `N` 0°, `P` 11°).
 - **Trou de fixation** : diamètre catalogue pour les tailles standard de
   tournage — trou cylindrique : IC 9.525 → 3.81, 12.7 → 5.16,
   15.875 → 6.35, 19.05 → 7.93, 25.4 → 9.12 mm ; trou à fraisure 40–60° :
@@ -161,8 +175,9 @@ avec un avertissement. **Utilisez `--size`, `--thickness`,
   la plage normalisée), diamètre 1.7 × trou, profondeur limitée (0.6 ×
   épaisseur pour une face, 0.35 × épaisseur par face pour deux faces). Le
   trou et la fraisure restent toujours à 0.3 mm au moins du bord de la face
-  de coupe et de la face d'appui : une valeur par défaut est réduite pour
-  tenir, une valeur explicite trop grande est refusée.
+  de coupe et de la face d'appui, plus la largeur de la préparation
+  d'arête : une valeur par défaut est réduite pour tenir, une valeur
+  explicite trop grande est refusée.
 - **Brise-copeaux** : modélisé de façon générique (gorge annulaire à
   distance paramétrable de l'arête, sur chaque face concernée, mesurée
   depuis le contour de cette face), pas comme la géométrie propriétaire
@@ -175,12 +190,20 @@ avec un avertissement. **Utilisez `--size`, `--thickness`,
   chanfrein + arrondi ; `K`/`P` (double chanfrein) approximés par un
   chanfrein simple. Appliquée au contour de la face de coupe, et aussi à
   celui de la face d'appui pour une plaquette réversible (négative, sans
-  brise-copeaux ni fraisure d'un seul côté). Quand le rayon de bec est
-  inférieur à épaisseur × tan(dépouille) (ex. CCMT09T304 : 0.4 < 0.49 mm),
-  OpenCASCADE approxime les flancs et ses opérations d'arrondi échouent : le
-  chanfrein est alors taillé par opération booléenne (géométrie identique)
-  et l'arrondi est approché par un micro-chanfrein reliant ses points de
-  tangence (signalé par un avertissement).
+  brise-copeaux ni fraisure d'un seul côté). Le trou par défaut se réduit
+  pour lui laisser la place ; elle ne doit pas descendre au-delà de la
+  moitié de l'épaisseur (de la demi-épaisseur pour une plaquette
+  réversible), sinon elle est refusée. Chaque opération du noyau est
+  contrôlée : un résultat qui déborde de la pièce ou dont la perte de volume
+  est sans rapport avec la cote est rejeté (OpenCASCADE rend parfois un
+  solide « valide » mais aberrant) ; en secours, seules des cotes plus
+  petites sont essayées. Quand le rayon de bec est inférieur ou égal à
+  épaisseur × tan(dépouille) (ex. CCMT09T304 : 0.4 < 0.49 mm), OpenCASCADE
+  approxime les flancs du bec et ses arrondis/chanfreins n'y sont pas
+  fiables : le chanfrein est alors taillé par opération booléenne
+  (géométrie identique) et l'arrondi est approché par un micro-chanfrein
+  reliant ses points de tangence (signalé par un avertissement), avec les
+  mêmes contrôles.
 - **Facettes de planage (fraisage)** : chaque pointe de coupe est remplacée
   par une facette faisant l'angle κr avec l'arête principale (celle qui
   arrive au bec dans le sens trigonométrique pour `R`/`N`, celle qui en part
@@ -278,9 +301,11 @@ python -m pytest
 Les tests couvrent le décodage ISO (valeurs catalogue), la validation des
 paramètres, la construction de toutes les combinaisons forme × type de
 fixation (solide valide, aucune fraisure ni gorge qui entame une arête), le
-fraisage, la préparation d'arête, le positionnement, les exports, le lot et
-la CLI. Ils tournent en intégration continue (GitHub Actions, Python 3.11
-et 3.13).
+fraisage, la préparation d'arête (y compris les cas où OpenCASCADE rendait
+un solide aberrant), le positionnement, les exports, le lot et la CLI, et
+vérifient qu'aucun solide (palette d'exemple comprise) ne déborde de son
+contour nominal. Ils tournent en intégration continue (GitHub Actions,
+Python 3.11, 3.13 et 3.14).
 
 ## Limites connues
 
@@ -297,7 +322,7 @@ et 3.13).
   d'attaque `Z` en position 7. Utilisez les paramètres explicites
   (`--hole-style`, `--wiper-angle`...).
 - Arrondi d'arête approché par un micro-chanfrein quand le rayon de bec est
-  inférieur à épaisseur × tan(dépouille) (voir plus haut).
+  inférieur ou égal à épaisseur × tan(dépouille) (voir plus haut).
 
 ## Licence
 

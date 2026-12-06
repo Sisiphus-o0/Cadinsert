@@ -53,7 +53,10 @@ def build_parts() -> list[tuple[str, object]]:
         milling("APKT1604PDR", "APKT1604PDR (fraisage, parallelogramme 85deg)",
                 corner_radius_mm=0.8),
     ]
-    # Exemple "parametres explicites", sans designation ISO du tout.
+    # Exemple "parametres explicites", sans designation ISO du tout. Depouille
+    # 5deg : le rayon de bec (0.8 mm) reste superieur au retrait de depouille
+    # (4.76 x tan 5deg = 0.42 mm), l'arrondi d'arete est donc un vrai conge
+    # (sinon il serait approche par un micro-chanfrein).
     explicit = InsertParams(
         label="custom-S19-explicit",
         shape_family="regular",
@@ -63,7 +66,7 @@ def build_parts() -> list[tuple[str, object]]:
         size_mm=19.05,
         thickness_mm=4.76,
         corner_radius_mm=0.8,
-        clearance_angle_deg=11.0,
+        clearance_angle_deg=5.0,
         hole_style="plain",
         hole_diameter_mm=6.35,
         chipbreaker_style="both",

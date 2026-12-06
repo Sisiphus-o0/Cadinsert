@@ -24,6 +24,9 @@ Conventions geometriques retenues (documentees au README) :
 - La preparation d'arete (arrondi, chanfrein) s'applique aux aretes de la
   face de coupe, et aussi a celles de la face du bas pour une plaquette
   reversible (negative, sans brise-copeaux ni fraisure d'un seul cote).
+  Chaque operation OCCT est controlee : un resultat qui deborde de la piece
+  de depart ou dont la perte de volume est sans rapport avec la cote est
+  rejete (OCCT rend parfois un solide "valide" mais aberrant).
 """
 
 from __future__ import annotations
@@ -65,15 +68,46 @@ def _is_clean(part: Part) -> bool:
     return bool(valid) and len(part.solids()) == 1
 
 
-def _try_edge_break(edges, value: float, op: Callable[[object, float], Part], label: str) -> Part | None:
-    """Tente `op(edges, value)` (fillet ou chamfer OCCT), avec quelques
-    valeurs voisines en secours : ces operations sont numeriquement
+# Tolerances du controle d'une operation d'arete (mm, mm3), et marge sur la
+# perte de volume theorique.
+_BBOX_TOL_MM = 1e-3
+_VOLUME_TOL_MM3 = 1e-3
+_REMOVED_VOLUME_SAFETY = 4.0
+
+
+def _within_bbox(part: Part, reference: Part, tol: float = _BBOX_TOL_MM) -> bool:
+    """Vrai si la boite englobante de `part` tient dans celle de `reference`."""
+    bb, ref = part.bounding_box(), reference.bounding_box()
+    return (bb.min.X >= ref.min.X - tol and bb.min.Y >= ref.min.Y - tol and bb.min.Z >= ref.min.Z - tol
+            and bb.max.X <= ref.max.X + tol and bb.max.Y <= ref.max.Y + tol and bb.max.Z <= ref.max.Z + tol)
+
+
+def _edge_break_is_sane(before: Part, after: Part, max_removed: float) -> bool:
+    """Un arrondi ou un chanfrein ne fait qu'enlever un peu de matiere le long
+    des aretes : le resultat doit tenir dans la piece de depart et la perte de
+    volume rester de l'ordre de longueur x section."""
+    if not _is_clean(after) or not _within_bbox(after, before):
+        return False
+    removed = before.volume - after.volume
+    return -_VOLUME_TOL_MM3 <= removed <= max_removed
+
+
+def _try_edge_break(part: Part, edges, value: float, op: Callable[[object, float], Part], label: str,
+                    section: Callable[[float], float]) -> Part | None:
+    """Tente `op(edges, value)` (fillet ou chamfer OCCT sur `part`), avec des
+    valeurs plus petites en secours : ces operations sont numeriquement
     fragiles sur de tres petites cotes, en particulier lorsqu'une depouille
-    est deja appliquee sur les memes faces. Renvoie None si tout echoue,
-    plutot que de lever une exception."""
+    est deja appliquee sur les memes faces. Jamais de valeur plus grande que
+    demandee : elle pourrait deborder de la terre du brise-copeaux.
+
+    `section(v)` majore l'aire de matiere enlevee par mm d'arete pour la cote
+    `v` ; le resultat est rejete s'il n'est pas coherent (voir
+    `_edge_break_is_sane`). Renvoie None si tout echoue, plutot que de lever
+    une exception."""
     if not edges:
         return None
-    for factor in (1.0, 0.75, 1.5, 0.5, 2.0, 0.25):
+    length = sum(e.length for e in edges)
+    for factor in (1.0, 0.75, 0.5, 0.25):
         v = value * factor
         if v <= 0:
             continue
@@ -81,8 +115,9 @@ def _try_edge_break(edges, value: float, op: Callable[[object, float], Part], la
             result = op(edges, v)
         except Exception:
             continue
-        if not _is_clean(result):
-            continue  # OCCT "reussit" parfois en rendant un solide invalide
+        max_removed = _REMOVED_VOLUME_SAFETY * length * section(v) + _VOLUME_TOL_MM3
+        if not _edge_break_is_sane(part, result, max_removed):
+            continue  # OCCT "reussit" parfois en rendant un solide invalide ou aberrant
         if factor != 1.0:
             warnings.warn(
                 f"{label}: {value} mm a echoue sur cette geometrie, valeur {v:.4g} mm "
@@ -203,6 +238,31 @@ def _rake_face(part: Part, p: InsertParams, *, top: bool):
     return max(faces, key=lambda f: f.bounding_box().diagonal)
 
 
+_EDGE_BREAK_FAILURE = "echec de l'operation OCCT, ou resultat aberrant rejete"
+
+
+def _honing_section(v: float) -> float:
+    # Aire enlevee par un conge de rayon v sur une arete d'angle interieur
+    # phi : v^2 (cot(phi/2) - (pi - phi)/2), soit 1.24 v^2 pour phi = 45deg
+    # (depouille maximale) et moins au-dessus.
+    return 1.3 * v * v
+
+
+def _chamfer_section(angle_deg: float) -> Callable[[float], float]:
+    # Triangle de cotes v (face de coupe) et v tan(angle) (flanc).
+    return lambda v: 0.5 * v * v * math.tan(math.radians(angle_deg))
+
+
+def _flanks_approximated(p: InsertParams) -> bool:
+    """Plaquette positive dont le rayon de bec est inferieur (ou egal) au
+    retrait de depouille, angle vif compris : le conge du bas aurait un rayon
+    negatif et OCCT approche les flancs (B-splines). Ses conges et chanfreins
+    y echouent ou rendent un solide valide mais aberrant ; on passe alors
+    directement par la decoupe booleenne (`_bevel`)."""
+    return (p.shape_family != "round" and p.clearance_angle_deg > 0
+            and p.corner_radius_mm <= p.clearance_inset_mm + 1e-6)
+
+
 def _bevel_cutter(face, *, z_face: float, z_ref: float, inset: float, angle_deg: float,
                   side: int, extent: float = 0.3) -> Part:
     """Volume a retirer pour tailler une facette le long du contour exterieur
@@ -224,22 +284,17 @@ def _bevel_cutter(face, *, z_face: float, z_ref: float, inset: float, angle_deg:
 
 
 def _bevel(part: Part, face, p: InsertParams, *, top: bool, z_ref: float, inset: float,
-           angle_deg: float) -> Part | None:
+           angle_deg: float, section: float) -> Part | None:
+    """Facette taillee par `_bevel_cutter`, controlee comme une operation OCCT
+    (`_edge_break_is_sane`, `section` = aire enlevee par mm d'arete)."""
     side = 1 if top else -1
     try:
         result = part - _bevel_cutter(face, z_face=side * p.thickness_mm / 2.0, z_ref=z_ref,
                                       inset=inset, angle_deg=angle_deg, side=side)
     except Exception:
         return None
-    return result if _is_clean(result) else None
-
-
-def _edge_break_failure_reason(p: InsertParams) -> str:
-    if 0 < p.corner_radius_mm < p.clearance_inset_mm:
-        return (f"rayon de bec ({p.corner_radius_mm} mm) inferieur au retrait de depouille "
-                f"({p.clearance_inset_mm:.2f} mm = epaisseur x tan(depouille)) : les flancs sont "
-                "approches par OCCT et ne se pretent pas a un conge")
-    return "echec de l'operation OCCT"
+    max_removed = _REMOVED_VOLUME_SAFETY * face.outer_wire().length * section + _VOLUME_TOL_MM3
+    return result if _edge_break_is_sane(part, result, max_removed) else None
 
 
 def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
@@ -247,13 +302,16 @@ def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
     coupe, et de la face du bas pour une plaquette reversible). Applique en
     dernier : un arrondi OCCT suivi d'un percage donne des solides invalides.
 
-    Le chanfrein et le conge OCCT sont tentes d'abord ; s'ils echouent (flancs
-    approches quand le rayon de bec est inferieur au retrait de depouille), le
+    Le chanfrein et le conge OCCT sont tentes d'abord, sauf sur des flancs
+    approches (`_flanks_approximated`) ; s'ils echouent ou sont rejetes, le
     chanfrein est taille par operation booleenne (geometrie identique) et
     l'arrondi est approche par un micro-chanfrein reliant ses points de
-    tangence (avec avertissement)."""
-    gamma = math.radians(p.edge_chamfer_angle_deg)
+    tangence (avec avertissement). Chaque resultat est controle
+    (`_edge_break_is_sane`)."""
+    angle = p.edge_chamfer_angle_deg
+    gamma = math.radians(angle)
     b, rho = p.edge_chamfer_mm, p.edge_honing_mm
+    occt = not _flanks_approximated(p)
     sides = [True, False] if p.double_sided else [True]
     for top in sides:
         side = 1 if top else -1
@@ -261,28 +319,31 @@ def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
         face = _rake_face(part, p, top=top)
         edges = face.outer_wire().edges()
         if b > 0:
-            broken = _try_edge_break(
-                edges, b,
-                lambda edges, v, face=face: chamfer(edges, length=v, angle=p.edge_chamfer_angle_deg,
-                                                    reference=face),
-                "Chanfrein d'arete",
-            )
+            broken = None
+            if occt:
+                broken = _try_edge_break(
+                    part, edges, b,
+                    lambda edges, v, face=face: chamfer(edges, length=v, angle=angle, reference=face),
+                    "Chanfrein d'arete", _chamfer_section(angle),
+                )
             if broken is None:
-                broken = _bevel(part, face, p, top=top, z_ref=z_face, inset=b,
-                                angle_deg=p.edge_chamfer_angle_deg)
+                broken = _bevel(part, face, p, top=top, z_ref=z_face, inset=b, angle_deg=angle,
+                                section=_chamfer_section(angle)(b))
             if broken is None:
                 warnings.warn(
-                    f"Chanfrein d'arete ({b} mm) impossible "
-                    f"({_edge_break_failure_reason(p)}) -- ignore, la plaquette garde une arete vive.",
+                    f"Chanfrein d'arete ({b} mm) impossible ({_EDGE_BREAK_FAILURE}) "
+                    "-- ignore, la plaquette garde une arete vive.",
                     stacklevel=3,
                 )
                 continue
             part = broken
             if rho > 0:
-                honed = _try_edge_break(
-                    _chamfer_cutting_edges(part, p, top=top), rho,
-                    lambda edges, v: fillet(edges, radius=v), "Arrondi d'arete",
-                )
+                honed = None
+                if occt:
+                    honed = _try_edge_break(
+                        part, _chamfer_cutting_edges(part, p, top=top), rho,
+                        lambda edges, v: fillet(edges, radius=v), "Arrondi d'arete", _honing_section,
+                    )
                 if honed is None:
                     # Micro-chanfrein entre la facette de chanfrein et le flanc.
                     honed = _bevel(
@@ -290,15 +351,19 @@ def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
                         z_ref=z_face - side * (b * math.tan(gamma) - rho * math.sin(gamma)),
                         inset=rho * math.cos(gamma),
                         angle_deg=math.degrees(math.atan((1 + math.sin(gamma)) / math.cos(gamma))),
+                        section=_honing_section(rho),
                     )
                     _warn_honing_approximated(p, honed)
                 if honed is not None:
                     part = honed
         elif rho > 0:
-            honed = _try_edge_break(edges, rho, lambda edges, v: fillet(edges, radius=v),
-                                    "Arrondi d'arete")
+            honed = None
+            if occt:
+                honed = _try_edge_break(part, edges, rho, lambda edges, v: fillet(edges, radius=v),
+                                        "Arrondi d'arete", _honing_section)
             if honed is None:
-                honed = _bevel(part, face, p, top=top, z_ref=z_face, inset=rho, angle_deg=45.0)
+                honed = _bevel(part, face, p, top=top, z_ref=z_face, inset=rho, angle_deg=45.0,
+                               section=0.5 * rho * rho)
                 _warn_honing_approximated(p, honed)
             if honed is not None:
                 part = honed
@@ -308,25 +373,29 @@ def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
 def _warn_honing_approximated(p: InsertParams, honed: Part | None) -> None:
     if honed is None:
         warnings.warn(
-            f"Arrondi d'arete ({p.edge_honing_mm} mm) impossible ({_edge_break_failure_reason(p)}) "
-            "-- ignore.",
+            f"Arrondi d'arete ({p.edge_honing_mm} mm) impossible ({_EDGE_BREAK_FAILURE}) -- ignore.",
             stacklevel=4,
         )
-    else:
-        warnings.warn(
-            f"Arrondi d'arete ({p.edge_honing_mm} mm) approche par un micro-chanfrein "
-            f"({_edge_break_failure_reason(p)}).",
-            stacklevel=4,
-        )
+        return
+    reason = ("rayon de bec inferieur ou egal au retrait de depouille "
+              f"({p.clearance_inset_mm:.2f} mm = epaisseur x tan(depouille)) : flancs approches par OCCT"
+              if _flanks_approximated(p) else _EDGE_BREAK_FAILURE)
+    warnings.warn(
+        f"Arrondi d'arete ({p.edge_honing_mm} mm) approche par un micro-chanfrein ({reason}).",
+        stacklevel=4,
+    )
 
 
-def _check_result(part: Part, label: str) -> None:
+def _check_result(part: Part, raw: Part, label: str) -> None:
+    """Dernier controle : un solide valide, unique, et contenu dans le brut
+    (toutes les operations apres le brut enlevent de la matiere)."""
     valid = part.is_valid() if callable(part.is_valid) else part.is_valid
     solids = len(part.solids())
-    if not valid or solids != 1:
+    contained = _within_bbox(part, raw)
+    if not valid or solids != 1 or not contained:
         warnings.warn(
-            f"{label}: le solide genere est suspect (valide={valid}, {solids} solide(s)) ; "
-            "verifiez la coherence des cotes.",
+            f"{label}: le solide genere est suspect (valide={valid}, {solids} solide(s)"
+            f"{'' if contained else ', deborde du brut'}) ; verifiez la coherence des cotes.",
             stacklevel=3,
         )
 
@@ -366,7 +435,7 @@ def build_turning_insert(params: InsertParams) -> Part:
 
     part = _apply_edge_preparation(part, p)
 
-    _check_result(part, p.label)
+    _check_result(part, raw, p.label)
     part = _place(part, p)
     part.label = p.label
     return part
