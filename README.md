@@ -150,8 +150,10 @@ liste complète des codes.
 - **Trou de fixation** : diamètre catalogue pour les tailles standard de
   tournage — trou cylindrique : IC 9.525 → 3.81, 12.7 → 5.16,
   15.875 → 6.35, 19.05 → 7.93, 25.4 → 9.12 mm ; trou à fraisure 40–60° :
-  IC 6.35 → 2.8, 9.525 → 4.4, 12.7 → 5.5 mm (valeurs identiques dans les
-  catalogues Dormer Pramet, Mitsubishi, Korloy, Tungaloy, Kennametal).
+  IC 6.35 → 2.8, 9.525 → 4.4, 12.7 → 5.5 mm, et rondes métriques
+  Ø 8 → 3.4, Ø 10 et 12 → 4.4, Ø 16 → 5.5 mm (valeurs des catalogues
+  Dormer Pramet, Mitsubishi, Korloy, Tungaloy, Kennametal, Widia). La série
+  dépend du type de fixation de la désignation, pas de l'angle de fraisure.
   Hors table : 0.40 × IC en tournage, 0.45 × IC en fraisage.
 
 Un code de taille sans IC standard correspondant (`PNMN120408`), une
@@ -207,16 +209,20 @@ avec un avertissement. **Utilisez `--size`, `--thickness`,
 - **Facettes de planage (fraisage)** : chaque pointe de coupe est remplacée
   par une facette faisant l'angle κr avec l'arête principale (celle qui
   arrive au bec dans le sens trigonométrique pour `R`/`N`, celle qui en part
-  pour `L` ; le grand côté pour un parallélogramme). Longueur par défaut
-  0.12 × IC, allongée si un rayon de bec doit y tenir (`--wiper-length`).
+  pour `L` ; le grand côté pour un parallélogramme). Longueur : valeur
+  catalogue quand elle est connue (SEKN1203AF : 2.33 mm, TPKN1603PD :
+  1.285 mm), sinon 0.15 × IC, allongée si un rayon de bec doit y tenir
+  (`--wiper-length`).
   La dépouille propre de la facette n'est pas modélisée (métadonnée).
 - **Forme "trigone" (W)** : hexagone à symétrie 3 (6 sommets), angles
   alternés 80°/160°, rayon de bec sur les 3 pointes seulement. La taille
   (code ISO comme `--size`) est la longueur de chacun des 6 segments.
 - **Parallélogrammes (A, B, K)** : grand côté = arête de coupe (code de
-  taille), largeur par défaut 0.6 × longueur (KNUX1604, APKT1604 :
-  ~9.5 mm), réglable par `--ratio` (grand côté / petit côté). Les versions
-  `R` et `L` sont l'image miroir l'une de l'autre.
+  taille), largeur = cercle inscrit standard le plus proche de
+  0.6 × longueur (16 mm → 9.525 mm), réglable par `--ratio` (grand côté /
+  petit côté). Valeur par défaut non recoupée au catalogue ; l'épaisseur des
+  APKT varie aussi selon le fabricant (4.76 ou 5.76 mm pour un code `04`).
+  Les versions `R` et `L` sont l'image miroir l'une de l'autre.
 - **Fraisage** : même moteur géométrique que le tournage (le vocabulaire
   de lettres ISO 1832 est partagé) ; une désignation avec facette de
   planage est traitée en fraisage automatiquement (trou par défaut plus
@@ -297,6 +303,12 @@ python examples/showcase.py [sortie.step]
 ```bash
 python -m pytest
 ```
+
+`tests/catalogue.csv` est un banc de comparaison : les cotes catalogue de
+26 plaquettes réelles (cercle inscrit, arête, épaisseur, trou, rayon,
+facette), chacune avec sa source, que le décodage doit retrouver à chaque
+modification (`tests/test_catalogue.py`). Pour l'étendre, ajoutez une
+ligne ; une case vide n'est pas vérifiée.
 
 Les tests couvrent le décodage ISO (valeurs catalogue), la validation des
 paramètres, la construction de toutes les combinaisons forme × type de

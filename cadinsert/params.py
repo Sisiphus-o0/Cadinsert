@@ -24,9 +24,15 @@ from .polygons import inscribed_diameter, insert_outline, max_corner_radius_for
 SHAPE_FAMILIES = ("round", "regular", "triangle", "trigon", "rhombus", "parallelogram", "rectangle")
 HANDS = (None, "R", "L", "N")
 ORIGINS = ("center", "corner")
-# Longueur par defaut de la facette de planage, en fraction du cercle inscrit
-# (SEKN1203AF, IC 12.7 -> 1.52 mm).
-DEFAULT_WIPER_LENGTH_RATIO = 0.12
+# Longueur de la facette de planage (elle ne figure pas dans la designation) :
+# valeurs catalogue connues, par (famille, nb de cotes, cercle inscrit, angle
+# d'attaque) -- SEKN1203AF (Hoffmann), TPKN1603PD (Widia) ; sinon une fraction
+# du cercle inscrit.
+STANDARD_WIPER_LENGTHS: dict[tuple[str, int | None, float, float], float] = {
+    ("regular", 4, 12.7, 45.0): 2.33,
+    ("triangle", None, 9.525, 90.0): 1.285,
+}
+DEFAULT_WIPER_LENGTH_RATIO = 0.15
 HOLE_STYLES = ("none", "plain", "countersunk_one", "countersunk_both")
 CHIPBREAKER_STYLES = ("none", "one", "both")
 COUNTERSINK_PROFILES = ("conical", "curved")
@@ -38,8 +44,10 @@ KINDS = ("turning", "milling")
 STANDARD_HOLE_DIAMETERS: dict[str, dict[float, float]] = {
     # trou cylindrique (plaquettes negatives, bridage par levier/goupille)
     "cylindrical": {9.525: 3.81, 12.7: 5.16, 15.875: 6.35, 19.05: 7.93, 25.4: 9.12},
-    # trou a fraisure 40-60deg (plaquettes positives vissees)
-    "countersunk_40_60": {6.35: 2.8, 9.525: 4.4, 12.7: 5.5},
+    # trou a fraisure 40-60deg (plaquettes positives vissees) ; 8, 10, 12 et
+    # 16 mm : plaquettes rondes metriques (RCMT0803M0, 10T3M0, 1204M0, 1606M0)
+    "countersunk_40_60": {6.35: 2.8, 8.0: 3.4, 9.525: 4.4, 10.0: 4.4, 12.0: 4.4, 12.7: 5.5,
+                          16.0: 5.5},
 }
 # Hors table : diametre en fraction du cercle inscrit (IC). Tournage :
 # CNMG1204 (IC 12.7) -> 5.08 mm, proche du catalogue (5.16) ; fraisage :
@@ -146,7 +154,12 @@ class InsertParams:
     def _wiper_length(self) -> float | None:
         if self.wiper_angle_deg is None or self.wiper_length_mm is not None:
             return self.wiper_length_mm
-        length = DEFAULT_WIPER_LENGTH_RATIO * self.inscribed_diameter_mm
+        ic = self.inscribed_diameter_mm
+        length = DEFAULT_WIPER_LENGTH_RATIO * ic
+        for (family, n, table_ic, lead), value in STANDARD_WIPER_LENGTHS.items():
+            if (family == self.shape_family and n == (self.n if family == "regular" else None)
+                    and abs(ic - table_ic) < 0.01 and abs(self.wiper_angle_deg - lead) < 1e-6):
+                length = value
         if self.corner_radius_mm > 0:
             # Allonger la facette pour loger le rayon de bec a ses extremites.
             for _ in range(20):
@@ -157,7 +170,7 @@ class InsertParams:
                 if r_max > 1.1 * self.corner_radius_mm:
                     break
                 length *= 1.2
-        return _floor(length, 2)
+        return _floor(length, 3)
 
     def outline(self) -> tuple[list[tuple[float, float]] | None, tuple[int, ...]]:
         """Contour de la face de coupe (avant rayon de bec) et sommets arrondis."""
@@ -557,7 +570,7 @@ def params_from_designation(d: Designation) -> InsertParams:
         shape_family=shape["family"],
         n=shape.get("n"),
         angle_deg=shape.get("angle"),
-        ratio=shape.get("ratio"),
+        ratio=d.ratio,
         size_mm=d.size_mm,
         thickness_mm=d.thickness_mm,
         corner_radius_mm=d.corner_radius_mm,

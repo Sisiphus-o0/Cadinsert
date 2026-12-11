@@ -1,6 +1,6 @@
 [project]
 name = "cadinsert"
-version = "0.3.0"
+version = "0.3.1"
 description = "Generateur de fichiers STEP pour plaquettes d'usinage (tournage/fraisage) selon la norme ISO 1832"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -190,7 +190,9 @@ def test_parallelogram_shapes():
     d = parse_designation("APKT1604PDR")
     assert d.shape_family == "parallelogram"
     assert d.size_mm == 16.0
-    assert d.inscribed_diameter_mm == pytest.approx(9.6)  # largeur par defaut 0.6 x longueur
+    # Largeur : cercle inscrit standard le plus proche de 0.6 x longueur.
+    assert d.inscribed_diameter_mm == pytest.approx(9.525)
+    assert parse_designation("APKT1003PDR").inscribed_diameter_mm == pytest.approx(6.35)
 
 
 def test_small_square_size_codes():

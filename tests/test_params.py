@@ -131,7 +131,7 @@ def test_catalogue_hole_diameters(designation, hole):
 
 
 def test_hole_ratio_used_outside_catalogue_table():
-    assert P("RCMT1204M0").resolved().hole_diameter_mm == pytest.approx(0.40 * 12.0)  # ronde metrique
+    assert P("RCMT2006M0").resolved().hole_diameter_mm == pytest.approx(0.40 * 20.0)  # ronde hors table
     assert P("CNMB120408").resolved().hole_diameter_mm == pytest.approx(0.40 * 12.7, abs=0.01)  # 90deg
     milling = replace(P("CNMG120408"), kind="milling").resolved()
     assert milling.hole_diameter_mm == pytest.approx(0.45 * 12.7, abs=0.01)

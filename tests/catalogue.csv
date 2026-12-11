@@ -1,0 +1,33 @@
+# Cotes catalogue de plaquettes reelles (mm), une ou plusieurs fiches fabricant/distributeur par ligne
+# (separees par " | "). Valeurs relevees en decembre 2026 dans les resultats de recherche qui citent ces
+# fiches ; les pages elles-memes n'ont pas ete relues directement : a recouper avant de s'y fier pour une cote.
+# Une case vide n'est pas verifiee (cote sans objet, ou absente de la source).
+# ic : cercle inscrit (diametre pour une ronde) ; edge : longueur d'arete l ; hole : diametre du trou d1 ;
+# radius : rayon de bec ; facet : longueur de la facette de planage (chanfrein de bec).
+designation,ic,edge,thickness,hole,radius,facet,source
+CNMG120408,12.7,12.9,4.76,5.16,0.8,,https://dormerpramet.com/uk-ie/en/p/7977112 | https://www.hoffmann-group.com/US/en/hus/p/250104-CCX
+CNMG090304,9.525,,3.18,3.81,0.4,,https://tungaloy.com/wpdata/wp-content/uploads/GC_2023-2024_G_B_Insert.pdf
+CNMG160612,15.875,,6.35,6.35,,,https://www.cutwel.co.uk/media/product-pdfs/downloads/Korloy%20Turning%20Inserts.pdf
+CNMG190612,19.05,,6.35,7.93,,,https://www.cutwel.co.uk/media/product-pdfs/downloads/Korloy%20Turning%20Inserts.pdf
+SNMG120408,12.7,12.7,4.76,5.16,0.8,,https://dormerpramet.com/p/8345568
+SNMM250732,25.4,,,9.12,,,https://www.kennametal.com/us/en/products/p.1875075.html
+TNMG160408,9.525,16.5,4.76,3.81,,,https://dormerpramet.com/p/6755893 | https://kennametal.com/us/en/products/p.tnmg.1158334.html
+WNMG080408,12.7,8.687,4.76,5.16,0.8,,https://www.kennametal.com/us/en/products/p.wnmg-ms.2244990.html
+DNMG150608,12.7,15.504,6.35,5.16,,,https://kennametal.com/za/en/products/p.dnmg.1158328.html | https://www.cutwel.co.uk/media/product-pdfs/lathe-tools/korloy-turning-inserts/DNMG-cutting-data.pdf
+VNMG160408,9.525,16.6,4.76,3.81,0.8,,https://dormerpramet.com/p/6755906 | https://kennametal.com/tw/en/products/p.vnmg.1159658.html
+CCMT060204,6.35,,2.38,2.8,0.4,,https://dormerpramet.com/p/7167452 | https://www.mitsubishicarbide.net/mht/enuk/turning_inserts/no_srs/20041455
+CCMT09T304,9.525,9.7,3.97,4.4,0.4,,https://dormerpramet.com/p/7167458 | https://www.mitsubishicarbide.net/mht/enuk/turning_inserts/no_srs/20089959
+CCMT120408,12.7,,4.76,5.5,0.8,,https://dormerpramet.com/p/6753772 | https://kennametal.com/br/en/products/p.ccmt-lf.1162363.html
+DCMT070204,6.35,7.752,2.38,,,,https://kennametal.com/nl/en/products/p.dcmt-lf.1132990.html
+DCMT11T304,9.525,11.628,3.97,4.4,0.4,,https://kennametal.com/tr/en/products/p.dcmt-uf.1161835.html
+TCMT110204,6.35,11.0,2.38,2.8,0.4,,https://widia.com/content/widia/nl/en/products/p.tcmt-medium-machining.2028589.html | https://www.hoffmann-group.com/US/en/hus/p/260952-CU7010
+TCMT16T304,9.525,16.5,3.97,4.4,0.4,,https://widia.com/us/en/products/p.2028607.html
+VBMT160408,9.525,16.6,4.76,4.4,0.8,,https://dormerpramet.com/p/6755901 | https://widia.com/pl/en/products/p.vbmt-medium-machining.2556760.html
+VCMT110304,6.35,11.1,3.18,,,,https://uk.rs-online.com/web/p/lathe-tool-holders-inserts/0729404
+SCMT09T304,9.525,9.525,3.97,4.4,0.4,,https://kennametal.com/il/en/products/p.scmt-lf.1869980.html | https://dormerpramet.com/br/en/p/7973844
+RCMT0803M0,8,,3.18,3.4,,,https://webshop.iscar.co.za/catalogue/product/1904815 | https://dormerpramet.com/uk-ie/en/p/6755831
+RCMT10T3M0,10,,3.97,4.4,,,https://www.mitsubishicarbide.net/mhg/enuk/turning_inserts/no_srs/30001746
+RCMT1204M0,12,,4.76,4.4,,,https://shop.butlerbros.com/catalogue/product/1605215 | https://kennametal.com/br/en/products/p.rcmt.1162249.html
+RCMT1606M0,16,,6.35,5.5,,,https://shop.butlerbros.com/catalogue/product/1633501 | https://www.widia.com/us/en/products/p.2957535.html
+SEKN1203AFTN,12.7,12.7,3.18,,0,2.33,https://www.hoffmann-group.com/US/en/hus/p/213906-UNI
+TPKN1603PDR,9.525,16.498,3.18,,,1.285,https://www.widia.com/us/en/products/p.3865253.html

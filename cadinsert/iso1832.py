@@ -66,9 +66,11 @@ SHAPES: dict[str, dict] = {
     "M": {"name": "Losange 86deg", "family": "rhombus", "angle": 86.0},
     "V": {"name": "Losange 35deg", "family": "rhombus", "angle": 35.0},
     # Parallelogrammes : la designation ne fixe que la longueur du grand cote
-    # (arete de coupe). Par defaut la largeur vaut PARALLELOGRAM_WIDTH_RATIO x
-    # longueur (KNUX1604, APKT1604 : ~9.5 mm pour 16 mm) ; ratio = grand cote /
-    # petit cote, ajustable avec --ratio.
+    # (arete de coupe). La largeur d'une designation est le cercle inscrit
+    # standard le plus proche de PARALLELOGRAM_WIDTH_RATIO x longueur
+    # (APKT1604, KNUX1604 : 9.525 mm pour 16 mm), voir `parallelogram_ratio` ;
+    # "ratio" (grand cote / petit cote) ci-dessous sert aux parametres
+    # explicites et se regle avec --ratio.
     "K": {"name": "Parallelogramme 55deg", "family": "parallelogram", "angle": 55.0,
           "ratio": math.sin(math.radians(55.0)) / 0.6, "iso_size": False},
     "A": {"name": "Parallelogramme 85deg", "family": "parallelogram", "angle": 85.0,
@@ -244,6 +246,18 @@ def iso_length_for_size(shape_code: str, size_mm: float) -> float:
     return size_mm
 
 
+PARALLELOGRAM_WIDTH_RATIO = 0.6
+
+
+def parallelogram_ratio(shape_code: str, length_mm: float) -> float:
+    """Rapport grand cote / petit cote d'un parallelogramme de grand cote
+    `length_mm` : sa largeur (distance entre les grands cotes) est le cercle
+    inscrit standard le plus proche de PARALLELOGRAM_WIDTH_RATIO x longueur."""
+    target = PARALLELOGRAM_WIDTH_RATIO * length_mm
+    width = min(STANDARD_IC_MM, key=lambda ic: abs(ic - target))
+    return length_mm * math.sin(math.radians(SHAPES[shape_code]["angle"])) / width
+
+
 def size_code_for_length(length_mm: float) -> str:
     """Code de taille ISO : partie entiere de la longueur arrondie au dixieme
     (ex. 16.498 -> 16.5 -> "16" ; 10.998 -> 11.0 -> "11")."""
@@ -262,8 +276,8 @@ def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[flo
     if shape["family"] == "round" and corner_code == "M0":
         return nominal, None  # ronde metrique : diametre = code
     if not shape.get("iso_size", True):
-        extra = (" ; largeur par defaut 0.6 x longueur (--ratio = grand cote / petit cote)"
-                 if shape["family"] == "parallelogram" else "")
+        extra = (" ; largeur = cercle inscrit standard le plus proche de 0.6 x longueur "
+                 "(--ratio = grand cote / petit cote)" if shape["family"] == "parallelogram" else "")
         return nominal, (
             f"taille {shape_code}..{size_code} : pas de correspondance normalisee pour la forme "
             f"{shape['name']} ; longueur d'arete {nominal:g} mm retenue (cote metrique directe)"
@@ -353,6 +367,7 @@ class Designation:
     wiper_clearance_deg: float | None = field(init=False)   # metadonnee
     thickness_mm: float = field(init=False)
     size_mm: float = field(init=False)  # IC pour round/regular, longueur d'arete sinon
+    ratio: float | None = field(init=False)  # grand cote / petit cote (rectangle, parallelogramme)
     inscribed_diameter_mm: float = field(init=False)
     # Approximations faites au decodage (cotes non normalisees...).
     notes: list[str] = field(init=False, default_factory=list)
@@ -417,9 +432,12 @@ class Designation:
         self.size_mm, note = resolve_size(self.shape_code, self.size_code, self.corner_code)
         if note:
             self.notes.append(note)
+        self.ratio = shape.get("ratio")
+        if self.shape_family == "parallelogram":
+            self.ratio = parallelogram_ratio(self.shape_code, self.size_mm)
         self.inscribed_diameter_mm = inscribed_diameter(
             self.shape_family, size_mm=self.size_mm, angle_deg=shape.get("angle"),
-            n=shape.get("n"), ratio=shape.get("ratio"),
+            n=shape.get("n"), ratio=self.ratio,
         )
 
     @property
