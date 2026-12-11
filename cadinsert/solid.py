@@ -73,6 +73,7 @@ def _is_clean(part: Part) -> bool:
 _BBOX_TOL_MM = 1e-3
 _VOLUME_TOL_MM3 = 1e-3
 _REMOVED_VOLUME_SAFETY = 4.0
+_MIN_REMOVED_FRACTION = 0.02
 
 
 def _within_bbox(part: Part, reference: Part, tol: float = _BBOX_TOL_MM) -> bool:
@@ -293,8 +294,13 @@ def _bevel(part: Part, face, p: InsertParams, *, top: bool, z_ref: float, inset:
                                       inset=inset, angle_deg=angle_deg, side=side)
     except Exception:
         return None
-    max_removed = _REMOVED_VOLUME_SAFETY * face.outer_wire().length * section + _VOLUME_TOL_MM3
-    return result if _edge_break_is_sane(part, result, max_removed) else None
+    expected = face.outer_wire().length * section
+    if not _edge_break_is_sane(part, result, _REMOVED_VOLUME_SAFETY * expected + _VOLUME_TOL_MM3):
+        return None
+    # Une facette passee hors matiere n'enleve rien : ce n'est pas un succes.
+    if part.volume - result.volume < _MIN_REMOVED_FRACTION * expected:
+        return None
+    return result
 
 
 def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
@@ -345,13 +351,20 @@ def _apply_edge_preparation(part: Part, p: InsertParams) -> Part:
                         lambda edges, v: fillet(edges, radius=v), "Arrondi d'arete", _honing_section,
                     )
                 if honed is None:
-                    # Micro-chanfrein entre la facette de chanfrein et le flanc.
-                    honed = _bevel(
+                    # Micro-chanfrein entre la facette de chanfrein et le flanc. Leur
+                    # jonction est a la profondeur z_j, en retrait de z_j tan(alpha)
+                    # sur une plaquette positive ; la facette relie le point du
+                    # chanfrein et le point du flanc situes a rho de la jonction.
+                    alpha = math.radians(p.clearance_angle_deg)
+                    z_j = b * math.tan(gamma) / (1 + math.tan(alpha) * math.tan(gamma))
+                    run = rho * (math.cos(gamma) - math.sin(alpha))
+                    drop = rho * (math.sin(gamma) + math.cos(alpha))
+                    honed = None if run <= 1e-9 else _bevel(
                         part, face, p, top=top,
-                        z_ref=z_face - side * (b * math.tan(gamma) - rho * math.sin(gamma)),
-                        inset=rho * math.cos(gamma),
-                        angle_deg=math.degrees(math.atan((1 + math.sin(gamma)) / math.cos(gamma))),
-                        section=_honing_section(rho),
+                        z_ref=z_face - side * (z_j - rho * math.sin(gamma)),
+                        inset=z_j * math.tan(alpha) + rho * math.cos(gamma),
+                        angle_deg=math.degrees(math.atan(drop / run)),
+                        section=0.5 * rho * rho * math.cos(gamma - alpha),
                     )
                     _warn_honing_approximated(p, honed)
                 if honed is not None:

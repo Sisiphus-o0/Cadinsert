@@ -196,3 +196,18 @@ def test_parallelogram_shapes():
 def test_small_square_size_codes():
     assert parse_designation("SNMG040408").inscribed_diameter_mm == pytest.approx(4.7625)
     assert parse_designation("SNMG030408").inscribed_diameter_mm == pytest.approx(3.96875, abs=1e-3)
+
+
+def test_zero_size_code_is_refused():
+    for designation in ("CNMG000408", "SNMG000408", "APKT0004PDR", "RCMT0004M0"):
+        with pytest.raises(ValueError, match="Code de taille invalide"):
+            parse_designation(designation)
+
+
+def test_triangle_codes_just_below_an_integer_length():
+    # l = 10.998, 21.997, 32.995 : codes reels 11, 22, 33 ; 10, 21, 32 n'existent pas.
+    for code, ic in (("11", 6.35), ("22", 12.7), ("33", 19.05)):
+        d = parse_designation(f"TNMG{code}0408")
+        assert d.inscribed_diameter_mm == pytest.approx(ic, abs=1e-3) and d.notes == []
+    for code in ("10", "21", "32"):
+        assert parse_designation(f"TNMG{code}0408").notes  # hors serie : signale

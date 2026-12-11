@@ -125,3 +125,33 @@ def test_shape_options_where_they_apply(capsys):
 def test_debug_shows_the_trace_of_value_errors():
     with pytest.raises(ValueError):
         main(["--debug", "generate", "CNMA120408", "--thickness", "0", "--info"])
+
+
+def test_batch_list_with_bom(tmp_path, capsys):
+    listing = tmp_path / "liste.txt"
+    listing.write_bytes(b"\xef\xbb\xbfTNMG160408\n")  # UTF-8 avec BOM (Bloc-notes Windows)
+    assert main(["batch", str(listing), "-d", str(tmp_path)]) == 0
+    assert (tmp_path / "TNMG160408.step").exists()
+
+
+def test_batch_refuses_info_and_honours_debug(tmp_path, capsys):
+    listing = tmp_path / "liste.txt"
+    listing.write_text("TNMG160408 --info\n", encoding="utf-8")
+    assert main(["batch", str(listing), "-d", str(tmp_path)]) == 1
+    assert "--info ne s'utilise pas" in capsys.readouterr().err
+    assert not (tmp_path / "TNMG160408.step").exists()
+    with pytest.raises(ValueError):
+        main(["--debug", "batch", str(listing), "-d", str(tmp_path)])
+
+
+def test_wiper_length_without_facet_is_refused(capsys):
+    assert main(["generate", "CNMG120408", "--wiper-length", "2", "--info"]) == 1
+    assert "--wiper-length est sans effet" in capsys.readouterr().err
+    assert main(["generate", "SEKN1203AFTN", "--wiper-length", "2", "--info"]) == 0
+
+
+def test_preview_extension_checked_before_anything_is_written(tmp_path, capsys):
+    out = tmp_path / "p.step"
+    assert main(["generate", "CNMG120408", "-o", str(out), "--preview", str(tmp_path / "p.jpg")]) == 1
+    assert "Format d'apercu inconnu" in capsys.readouterr().err
+    assert not out.exists()

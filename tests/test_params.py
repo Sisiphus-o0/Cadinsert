@@ -182,3 +182,25 @@ def test_default_hole_leaves_room_for_edge_preparation():
         q = milling_params_from_designation(parse_designation("KNMT080200T")).resolved()
     assert q.edge_chamfer_mm == 0.15
     assert q.countersink_diameter_mm / 2 + 0.3 + 0.15 <= q.inscribed_diameter_mm / 2 + 1e-9
+
+
+def test_countersink_angle_override_keeps_catalogue_hole():
+    assert replace(P("CCMT09T304"), countersink_angle_deg=90.0).resolved().hole_diameter_mm == 4.4
+    # Type B (fraisure 70-90deg) : pas de table, meme en forcant l'angle a 60.
+    assert replace(P("CCMB09T304"), countersink_angle_deg=60.0).resolved().hole_diameter_mm == \
+        pytest.approx(0.40 * 9.525, abs=0.01)
+    # Sans designation, la serie se deduit du style de trou et de l'angle.
+    explicit = InsertParams(label="x", shape_family="rhombus", n=None, angle_deg=80.0, ratio=None,
+                            size_mm=9.672, thickness_mm=3.97, corner_radius_mm=0.4,
+                            clearance_angle_deg=7.0, hole_style="countersunk_one",
+                            countersink_angle_deg=60.0)
+    assert explicit.resolved().hole_diameter_mm == 4.4
+
+
+def test_outline_before_resolution_with_wiper_facet():
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        p = milling_params_from_designation(parse_designation("SEKN1203AFTN"))
+    vertices, facet_ends = p.outline()
+    assert len(vertices) == 8 and len(facet_ends) == 8
+    assert p.outline() == p.resolved().outline()

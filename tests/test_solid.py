@@ -301,3 +301,17 @@ def test_showcase_parts_have_sane_dimensions():
     for label, part in parts:
         bb = part.bounding_box()
         assert max(bb.size.X, bb.size.Y) < 30 and bb.size.Z < 7, f"{label}: {bb.size}"
+
+
+@pytest.mark.parametrize("designation, mill", [("SGMN120408S", False), ("SDMT120408S", False),
+                                               ("SEKN1203AFSN", True), ("SCMT120404S", False)])
+def test_honing_after_chamfer_removes_material_whatever_the_clearance(designation, mill):
+    # Le micro-chanfrein de repli passait hors matiere a forte depouille.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        d = parse_designation(designation)
+        p = (milling_params_from_designation(d) if mill else params_from_designation(d)).resolved()
+    part = build(p)
+    assert_sane(part, p)
+    removed = build(replace(p, edge_honing_mm=0.0)).volume - part.volume
+    assert 0.003 < removed < 0.03

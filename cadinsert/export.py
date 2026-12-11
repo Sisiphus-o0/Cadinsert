@@ -93,11 +93,18 @@ def make_palette(parts: list[tuple[str, Part]], columns: int = 4, gap_mm: float 
     return Compound(children=children)
 
 
-def write_preview(part: Part, path: str, title: str | None = None) -> None:
-    """Ecrit un apercu SVG (traits) ou PNG (ombre) de `part`."""
+def preview_format(path: str) -> str:
+    """Extension d'apercu (".svg" ou ".png") ; ValueError si inconnue."""
     ext = _extension(path)
     if ext not in PREVIEW_FORMATS:
-        raise ValueError(f"Format d'apercu inconnu {ext!r} : {' ou '.join(PREVIEW_FORMATS)}.")
+        raise ValueError(f"Format d'apercu inconnu {ext or '(sans extension)'!r} pour {path!r} : "
+                         f"{' ou '.join(PREVIEW_FORMATS)}.")
+    return ext
+
+
+def write_preview(part: Part, path: str, title: str | None = None) -> None:
+    """Ecrit un apercu SVG (traits) ou PNG (ombre) de `part`."""
+    ext = preview_format(path)
     _check_folder(path)
     if ext == ".svg":
         _write_svg(part, path)

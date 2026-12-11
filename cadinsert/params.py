@@ -90,10 +90,10 @@ class HoleGeometry:
 class InsertParams:
     label: str
 
-    shape_family: str          # "round" | "regular" | "triangle" | "trigon" | "rhombus" | "rectangle"
+    shape_family: str          # une des SHAPE_FAMILIES
     n: int | None               # nb de cotes (famille "regular")
-    angle_deg: float | None     # angle aigu / caracteristique (rhombus, trigon)
-    ratio: float | None         # grand cote / petit cote (rectangle)
+    angle_deg: float | None     # angle aigu / caracteristique (rhombus, parallelogram, trigon)
+    ratio: float | None         # grand cote / petit cote (rectangle, parallelogram)
 
     size_mm: float               # IC (round/regular) ou longueur d'arete (autres)
     thickness_mm: float
@@ -130,6 +130,12 @@ class InsertParams:
     origin: str = "center"
     rotation_deg: float = 0.0
 
+    # Serie de diametres de trou catalogue du type de fixation ISO d'origine
+    # ("cylindrical" | "countersunk_40_60"), "" si le type n'a pas de table,
+    # None sans designation (la serie se deduit alors du style de trou et de
+    # l'angle de fraisure).
+    hole_series: str | None = None
+
     # -- grandeurs derivees ---------------------------------------------------
     @property
     def inscribed_diameter_mm(self) -> float:
@@ -155,9 +161,12 @@ class InsertParams:
 
     def outline(self) -> tuple[list[tuple[float, float]] | None, tuple[int, ...]]:
         """Contour de la face de coupe (avant rayon de bec) et sommets arrondis."""
+        length = self.wiper_length_mm
+        if self.wiper_angle_deg is not None and length is None:
+            length = self._wiper_length()  # parametres pas encore resolus
         return insert_outline(self.shape_family, size_mm=self.size_mm, angle_deg=self.angle_deg,
                               n=self.n, ratio=self.ratio, wiper_angle_deg=self.wiper_angle_deg,
-                              wiper_length_mm=self.wiper_length_mm, hand=self.hand)
+                              wiper_length_mm=length, hand=self.hand)
 
     @property
     def clearance_inset_mm(self) -> float:
@@ -184,10 +193,15 @@ class InsertParams:
         if self.kind != "turning" or self.hole_style == "none":
             return None
         if self.hole_style == "plain":
-            table = STANDARD_HOLE_DIAMETERS["cylindrical"]
-        elif self.countersink_angle_deg <= 60.0:
-            table = STANDARD_HOLE_DIAMETERS["countersunk_40_60"]
+            series = "cylindrical"
+        elif self.hole_series is not None:
+            # Type de fixation connu : la serie ne depend pas de l'angle de
+            # fraisure, que l'utilisateur peut surcharger.
+            series = self.hole_series if self.hole_series != "cylindrical" else ""
         else:
+            series = "countersunk_40_60" if self.countersink_angle_deg <= 60.0 else ""
+        table = STANDARD_HOLE_DIAMETERS.get(series)
+        if table is None:
             return None
         ic = self.inscribed_diameter_mm
         for table_ic, d in table.items():
@@ -552,6 +566,7 @@ def params_from_designation(d: Designation) -> InsertParams:
         chipbreaker_style=d.chipbreaker_style,
         wiper_angle_deg=d.wiper_angle_deg,
         hand=d.direction_code,
+        hole_series=d.hole_series or "",
     )
     if d.countersink_angle_deg is not None:
         p.countersink_angle_deg = d.countersink_angle_deg

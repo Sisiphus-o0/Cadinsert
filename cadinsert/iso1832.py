@@ -12,7 +12,8 @@ Positions de la designation (norme ISO 1832) :
 Les codes LETTRES (positions 1-4, 8, 9) sont repris des tables de la norme.
 
 Taille (position 5) : le code est la partie entiere de la longueur d'arete
-de coupe "l" en mm (arrondie au dixieme). Les plaquettes standard ont un
+de coupe "l" en mm (lue telle quelle, puis arrondie au dixieme : 10.998 ->
+"11"). Les plaquettes standard ont un
 cercle inscrit (IC) pris dans une serie en pouces (6.35, 9.525, 12.7 ...) :
 le code est decode en retrouvant l'IC de cette serie qui donne la longueur
 codee. Exemples : C 12 -> IC 12.7 (l = 12.90) ; T 16 -> IC 9.525
@@ -107,6 +108,8 @@ TOLERANCE_CLASSES = {"A", "C", "E", "F", "G", "H", "J", "K", "L", "M", "N", "U"}
 # countersink_angle: angle (inclus) de fraisure retenu. La norme distingue
 #   les fraisures 40-60deg (W, T, Q, U) et 70-90deg (B, H, C, J) ; on retient
 #   la borne haute de chaque plage (fraisure la moins profonde).
+# La serie de diametres de trou catalogue se deduit du type : voir
+# `hole_series`.
 _CS_40_60 = 60.0
 _CS_70_90 = 90.0
 FIXING_TYPES: dict[str, dict] = {
@@ -125,6 +128,18 @@ FIXING_TYPES: dict[str, dict] = {
     "C": {"hole": "countersunk_both", "chipbreaker": "none", "countersink_angle": _CS_70_90},
     "J": {"hole": "countersunk_both", "chipbreaker": "both", "countersink_angle": _CS_70_90},
 }
+
+def hole_series(fixing_code: str) -> str | None:
+    """Serie de diametres de trou catalogue d'un type de fixation :
+    "cylindrical" (A, M, G), "countersunk_40_60" (W, T, Q, U), None sinon
+    (pas de trou, ou fraisure 70-90deg sans table)."""
+    fixing = FIXING_TYPES[fixing_code]
+    if fixing["hole"] == "plain":
+        return "cylindrical"
+    if fixing.get("countersink_angle") == _CS_40_60:
+        return "countersunk_40_60"
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Position 5 : taille -- serie normalisee des cercles inscrits (pouces)
@@ -242,6 +257,8 @@ def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[flo
     IC est retenu et l'avertissement donne la cote `--size` des autres."""
     shape = SHAPES[shape_code]
     nominal = float(int(size_code))
+    if nominal == 0:
+        raise ValueError(f"Code de taille invalide: {size_code!r}.")
     if shape["family"] == "round" and corner_code == "M0":
         return nominal, None  # ronde metrique : diametre = code
     if not shape.get("iso_size", True):
@@ -254,9 +271,16 @@ def resolve_size(shape_code: str, size_code: str, corner_code: str) -> tuple[flo
         )
     # Deux passes : partie entiere stricte d'abord (S 04 -> IC 4.76 sans
     # ambiguite), puis apres arrondi au dixieme (T 11 -> IC 6.35, l = 10.998).
+    # Une longueur a moins de 0.01 mm sous un entier (10.998, 21.997, 32.995)
+    # n'est lue qu'arrondie : T 10, T 21 et T 32 n'existent pas.
     # Si plusieurs IC donnent le meme code dans une passe (C 04, W 03...), le
     # plus petit est retenu et l'avertissement donne la cote --size des autres.
-    for code_of in (lambda length: f"{int(length + 1e-9):02d}", size_code_for_length):
+    def strict_code(length: float) -> str | None:
+        if math.ceil(length) - length < 0.01:
+            return None
+        return f"{int(length + 1e-9):02d}"
+
+    for code_of in (strict_code, size_code_for_length):
         candidates = [
             ic for ic in STANDARD_IC_MM
             if code_of(iso_length_for_size(shape_code, size_for_ic(shape_code, ic))) == size_code
@@ -323,6 +347,7 @@ class Designation:
     hole_style: str = field(init=False)
     chipbreaker_style: str = field(init=False)
     countersink_angle_deg: float | None = field(init=False)
+    hole_series: str | None = field(init=False)  # serie de trous catalogue, voir hole_series()
     corner_radius_mm: float = field(init=False)
     wiper_angle_deg: float | None = field(init=False)       # kappa_r (fraisage), sinon None
     wiper_clearance_deg: float | None = field(init=False)   # metadonnee
@@ -363,6 +388,7 @@ class Designation:
         self.hole_style = fixing["hole"]
         self.chipbreaker_style = fixing["chipbreaker"]
         self.countersink_angle_deg = fixing.get("countersink_angle")
+        self.hole_series = hole_series(self.fixing_code)
         self.corner_radius_mm = corner_radius_from_code(self.corner_code)
         self.wiper_angle_deg = self.wiper_clearance_deg = None
         wiper = self.corner_code if self.corner_code.isalpha() else self.wiper_code

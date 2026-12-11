@@ -20,7 +20,8 @@ from .iso1832 import (
     WIPER_LEAD_ANGLES,
     parse_designation,
 )
-from .export import EXPORT_FORMATS, export_format, export_part, make_palette, write_preview
+from .export import (EXPORT_FORMATS, export_format, export_part, make_palette, preview_format,
+                     write_preview)
 from .milling import milling_params_from_designation
 from .params import InsertParams, params_from_designation
 from .solid import build_turning_insert, export_insert_step
@@ -188,6 +189,9 @@ def _params_from_args(args: argparse.Namespace) -> InsertParams:
     }
     if overrides:
         params = replace(params, **overrides)
+    if args.wiper_length is not None and params.wiper_angle_deg is None:
+        raise ValueError("--wiper-length est sans effet sans facette de planage (--wiper-angle, ou "
+                         "designation a bec de fraisage comme SEKN1203AFTN).")
     return params
 
 
@@ -245,7 +249,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 0
 
     output = args.output or _default_output_name(args, params)
-    export_format(output)  # extension verifiee avant la construction
+    export_format(output)  # extensions verifiees avant la construction
+    if args.preview:
+        preview_format(args.preview)
     part = build_turning_insert(params)
     export_insert_step(part, output)
     print(f"-> {output} (volume {part.volume:.2f} mm3)")
@@ -267,10 +273,12 @@ def _read_batch_lines(source: str) -> list[tuple[int, str]]:
         text = sys.stdin.read()
     else:
         try:
-            with open(source, encoding="utf-8") as f:
+            # utf-8-sig : tolere le BOM des fichiers enregistres sous Windows.
+            with open(source, encoding="utf-8-sig") as f:
                 text = f.read()
         except OSError as e:
             raise OSError(f"Liste illisible {source!r}: {e}") from e
+    text = text.lstrip("\ufeff")
     entries = []
     for number, raw in enumerate(text.splitlines(), start=1):
         line = raw.split("#", 1)[0].strip()
@@ -302,20 +310,26 @@ def cmd_batch(args: argparse.Namespace) -> int:
             warnings.simplefilter("always")
             try:
                 item = item_parser.parse_args(shlex.split(line))
+                if item.info:
+                    raise ValueError("--info ne s'utilise pas dans une ligne de lot (essayez "
+                                     "'cadinsert generate ... --info').")
                 params = _params_from_args(item).resolved()
                 output = _in_folder(args.dir, item.output or _default_output_name(item, params))
                 export_format(output)
-                part = build_turning_insert(params)
-                export_insert_step(part, output)
                 if item.preview:
                     preview = _in_folder(args.dir, item.preview)
+                    preview_format(preview)
                 elif args.preview:
                     preview = os.path.splitext(output)[0] + "." + args.preview
                 else:
                     preview = None
+                part = build_turning_insert(params)
+                export_insert_step(part, output)
                 if preview:
                     write_preview(part, preview, title=params.label)
             except (ValueError, OSError, SystemExit) as e:
+                if args.debug and not isinstance(e, SystemExit):
+                    raise
                 failures += 1
                 print(f"Erreur ligne {number} ({name}): {e}", file=sys.stderr)
                 continue
